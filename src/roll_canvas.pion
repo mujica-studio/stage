@@ -1,5 +1,7 @@
-// GPU-rendered Interactive Piano Roll Editor Canvas (4 octaves C2..C6, beat/bar grid,
-// sustain pedal lane, playhead scrubber, and click-to-add / click-to-remove note editing).
+// GPU-rendered Interactive Piano Roll Editor Canvas:
+// - Configurable zoom & scroll, Tempo Map ruler markers, multi-selection highlights
+// - Note body + right-edge resize handle hit-testing, snapped grid cell creation
+// - Interactive Velocity bar lane + CC 64 Sustain Pedal curve lane.
 
 import "paint"
 import "mujica_midi"
@@ -8,13 +10,39 @@ pub let roll_pitch_min : Int = 36 // C2
 pub let roll_pitch_max : Int = 83 // B5 (48 semitones)
 pub let roll_gutter_w : Double = 46.0
 pub let roll_ruler_h : Double = 24.0
-pub let roll_sustain_h : Double = 22.0
+pub let roll_velocity_h : Double = 46.0
+pub let roll_sustain_h : Double = 26.0
 
 pub struct RollRenderParams {
   pub project : mujica_midi::Project
   pub theme : mujica_midi::StageTheme
+  pub color_mode : mujica_midi::VisualColorMode
   pub pos_secs : Double
   pub selected_note_id : Int
+  pub selected_note_ids : Array[Int]
+  pub zoom_x : Double
+  pub scroll_beats : Double
+  pub grid_div : Int // 1=1/4, 2=1/8, 4=1/16
+  pub filter_track_id : Int // -1 = all tracks
+}
+
+pub fn default_roll_params(
+  project : mujica_midi::Project,
+  pos_secs : Double,
+  selected_note_id : Int,
+) -> RollRenderParams {
+  RollRenderParams::{
+    project: project,
+    theme: project.visual.theme,
+    color_mode: project.visual.color_mode,
+    pos_secs: pos_secs,
+    selected_note_id: selected_note_id,
+    selected_note_ids: [],
+    zoom_x: 1.0,
+    scroll_beats: 0.0,
+    grid_div: 2,
+    filter_track_id: -1,
+  }
 }
 
 pub fn roll_total_beats(proj : mujica_midi::Project) -> Double {
@@ -23,11 +51,138 @@ pub fn roll_total_beats(proj : mujica_midi::Project) -> Double {
   if beats < 16.0 { 16.0 } else { beats + 2.0 }
 }
 
-/// Hit-test a pointer click on the Piano Roll canvas.
-/// Returns:
-/// - (0, beat_secs, 0) when clicking the top ruler (scrub playhead)
-/// - (1, note_id, pitch) when clicking an existing note
-/// - (2, start_tick, pitch) when clicking empty pitch grid cell (snapped to 1/8 note)
+pub fn roll_visible_beats(proj : mujica_midi::Project, zoom_x : Double) -> Double {
+  let z = mujica_midi::clamp_f(zoom_x, 0.5, 6.0)
+  let vis = roll_total_beats(proj) / z
+  if vis < 4.0 { 4.0 } else { vis }
+}
+
+fn roll_note_selected(p : RollRenderParams, id : Int) -> Bool {
+  if id == p.selected_note_id && id >= 0 { return true }
+  let mut i = 0
+  while i < p.selected_note_ids.length() {
+    if p.selected_note_ids[i] == id { return true }
+    i += 1
+  }
+  false
+}
+
+/// Hit-test a pointer click on the Piano Roll canvas (zoom/scroll-aware).
+/// Returns `(kind, arg1, arg2)`:
+/// - `(0, tick, 0)`        : top ruler scrub
+/// - `(1, note_id, pitch)` : existing note body (select / drag-move)
+/// - `(2, start_tick, pitch)`: empty grid cell (add note snapped to grid_div)
+/// - `(3, note_id, pitch)` : existing note right resize handle (drag-resize)
+/// - `(4, note_id, new_vel)`: velocity lane bar (adjust velocity 1..127)
+/// - `(5, tick, new_val)`  : sustain CC 64 lane (toggle/set pedal 0 or 127)
+/// - `(-1, 0, 0)`          : outside interactive area
+pub fn roll_hit_test_ex(
+  px : Double,
+  py : Double,
+  w : Double,
+  h : Double,
+  p : RollRenderParams,
+) -> (Int, Int, Int) {
+  let bottom_lanes_h = roll_velocity_h + roll_sustain_h
+  if w <= roll_gutter_w + 10.0 || h <= roll_ruler_h + bottom_lanes_h + 24.0 {
+    return (-1, 0, 0)
+  }
+  let proj = p.project
+  let ppq = if proj.ppq > 0 { proj.ppq } else { 480 }
+  let grid_w = w - roll_gutter_w
+  let grid_h = h - roll_ruler_h - bottom_lanes_h
+  let vis_beats = roll_visible_beats(proj, p.zoom_x)
+  let scroll_b = if p.scroll_beats < 0.0 { 0.0 } else { p.scroll_beats }
+  let rows = roll_pitch_max - roll_pitch_min + 1
+  let row_h = grid_h / rows.to_double()
+
+  // 0. Ruler scrub
+  if py <= roll_ruler_h && px >= roll_gutter_w {
+    let beat = scroll_b + mujica_midi::clamp_f((px - roll_gutter_w) / grid_w, 0.0, 1.0) * vis_beats
+    let tick = (beat * ppq.to_double()).round().to_int()
+    return (0, if tick < 0 { 0 } else { tick }, 0)
+  }
+
+  if px < roll_gutter_w {
+    return (-1, 0, 0)
+  }
+
+  let vel_top = roll_ruler_h + grid_h
+  let sus_top = vel_top + roll_velocity_h
+
+  // 4. Velocity bar lane
+  if py >= vel_top && py < sus_top {
+    let frac = mujica_midi::clamp_f(1.0 - (py - vel_top - 4.0) / (roll_velocity_h - 8.0), 0.05, 1.0)
+    let new_vel = mujica_midi::clamp_int((frac * 127.0).round().to_int(), 1, 127)
+    // Find nearest note horizontally
+    let mut best_id = -1
+    let mut best_dist = 18.0
+    let mut i = 0
+    while i < proj.notes.length() {
+      let n = proj.notes[i]
+      if p.filter_track_id < 0 || n.track == p.filter_track_id {
+        let nb = n.start_tick.to_double() / ppq.to_double()
+        let nx = roll_gutter_w + ((nb - scroll_b) / vis_beats) * grid_w
+        let d = if px >= nx { px - nx } else { nx - px }
+        if d < best_dist {
+          best_dist = d
+          best_id = n.id
+        }
+      }
+      i += 1
+    }
+    if best_id >= 0 {
+      return (4, best_id, new_vel)
+    }
+    return (-1, 0, 0)
+  }
+
+  // 5. Sustain CC 64 lane
+  if py >= sus_top && py <= h {
+    let beat = scroll_b + ((px - roll_gutter_w) / grid_w) * vis_beats
+    let div = if p.grid_div <= 0 { 2 } else { p.grid_div }
+    let step = ppq / div
+    let tick = ((beat * div.to_double()).round().to_int()) * (if step > 0 { step } else { 120 })
+    let safe_tick = if tick < 0 { 0 } else { tick }
+    let cur = mujica_midi::sustain_value_at(proj, safe_tick)
+    let next_val = if cur >= 64 { 0 } else { 127 }
+    return (5, safe_tick, next_val)
+  }
+
+  // 1 & 3. Existing notes (check resize handle on right edge first)
+  let mut i = proj.notes.length() - 1
+  while i >= 0 {
+    let n = proj.notes[i]
+    if (p.filter_track_id < 0 || n.track == p.filter_track_id) && n.pitch >= roll_pitch_min && n.pitch <= roll_pitch_max {
+      let row_idx = roll_pitch_max - n.pitch
+      let ny = roll_ruler_h + row_idx.to_double() * row_h
+      let nb0 = n.start_tick.to_double() / ppq.to_double()
+      let nb_dur = n.duration_ticks.to_double() / ppq.to_double()
+      let nx0 = roll_gutter_w + ((nb0 - scroll_b) / vis_beats) * grid_w
+      let nw = (nb_dur / vis_beats) * grid_w
+      let draw_w = if nw > 6.0 { nw } else { 6.0 }
+      if px >= nx0 - 2.0 && px <= nx0 + draw_w + 3.0 && py >= ny - 1.0 && py <= ny + row_h + 1.0 {
+        if draw_w >= 14.0 && px >= nx0 + draw_w - 6.0 {
+          return (3, n.id, n.pitch)
+        }
+        return (1, n.id, n.pitch)
+      }
+    }
+    i -= 1
+  }
+
+  // 2. Empty grid cell -> snap to grid_div
+  let div = if p.grid_div <= 0 { 2 } else { p.grid_div }
+  let beat = scroll_b + ((px - roll_gutter_w) / grid_w) * vis_beats
+  let snapped = (beat * div.to_double()).floor().to_int()
+  let step = ppq / div
+  let tick = if snapped < 0 { 0 } else { snapped * (if step > 0 { step } else { 120 }) }
+  let row_idx = ((py - roll_ruler_h) / row_h).floor().to_int()
+  let pitch = mujica_midi::clamp_int(roll_pitch_max - row_idx, roll_pitch_min, roll_pitch_max)
+  (2, tick, pitch)
+}
+
+/// Backward-compatible wrapper using default zoom/scroll.
 pub fn roll_hit_test(
   px : Double,
   py : Double,
@@ -35,71 +190,36 @@ pub fn roll_hit_test(
   h : Double,
   proj : mujica_midi::Project,
 ) -> (Int, Int, Int) {
-  if w <= roll_gutter_w + 10.0 || h <= roll_ruler_h + roll_sustain_h + 10.0 {
-    return (-1, 0, 0)
-  }
-  let grid_w = w - roll_gutter_w
-  let grid_h = h - roll_ruler_h - roll_sustain_h
-  let total_beats = roll_total_beats(proj)
-  let rows = roll_pitch_max - roll_pitch_min + 1
-  let row_h = grid_h / rows.to_double()
-
-  // Ruler scrub
-  if py <= roll_ruler_h && px >= roll_gutter_w {
-    let beat = mujica_midi::clamp_f((px - roll_gutter_w) / grid_w, 0.0, 1.0) * total_beats
-    let tick = (beat * proj.ppq.to_double()).round().to_int()
-    return (0, tick, 0)
-  }
-
-  if px < roll_gutter_w || py > roll_ruler_h + grid_h {
-    return (-1, 0, 0)
-  }
-
-  // Check existing notes first
-  let mut i = proj.notes.length() - 1
-  while i >= 0 {
-    let n = proj.notes[i]
-    if n.pitch >= roll_pitch_min && n.pitch <= roll_pitch_max {
-      let row_idx = roll_pitch_max - n.pitch
-      let ny = roll_ruler_h + row_idx.to_double() * row_h
-      let nx0 = roll_gutter_w + (n.start_tick.to_double() / proj.ppq.to_double() / total_beats) * grid_w
-      let nw = (n.duration_ticks.to_double() / proj.ppq.to_double() / total_beats) * grid_w
-      let draw_w = if nw > 5.0 { nw } else { 5.0 }
-      if px >= nx0 - 2.0 && px <= nx0 + draw_w + 2.0 && py >= ny - 1.0 && py <= ny + row_h + 1.0 {
-        return (1, n.id, n.pitch)
-      }
-    }
-    i -= 1
-  }
-
-  // Empty grid cell -> snap to eighth note
-  let beat = ((px - roll_gutter_w) / grid_w) * total_beats
-  let snapped_eighth = (beat * 2.0).floor().to_int()
-  let tick = if snapped_eighth < 0 { 0 } else { snapped_eighth * (proj.ppq / 2) }
-  let row_idx = ((py - roll_ruler_h) / row_h).floor().to_int()
-  let pitch = mujica_midi::clamp_int(roll_pitch_max - row_idx, roll_pitch_min, roll_pitch_max)
-  (2, tick, pitch)
+  roll_hit_test_ex(px, py, w, h, default_roll_params(proj, 0.0, -1))
 }
 
 pub fn build_roll_rects(w : Double, h : Double, p : RollRenderParams) -> Array[paint::Rect] {
   let rects : Array[paint::Rect] = []
-  if w < 80.0 || h < 80.0 {
+  let bottom_lanes_h = roll_velocity_h + roll_sustain_h
+  if w < 80.0 || h < roll_ruler_h + bottom_lanes_h + 24.0 {
     return rects
   }
 
+  let proj = p.project
+  let ppq = if proj.ppq > 0 { proj.ppq } else { 480 }
   let pal = mujica_midi::theme_palette(p.theme)
   let grid_w = w - roll_gutter_w
-  let grid_h = h - roll_ruler_h - roll_sustain_h
+  let grid_h = h - roll_ruler_h - bottom_lanes_h
+  let vel_top = roll_ruler_h + grid_h
+  let sus_top = vel_top + roll_velocity_h
   let rows = roll_pitch_max - roll_pitch_min + 1
   let row_h = grid_h / rows.to_double()
-  let total_beats = roll_total_beats(p.project)
+  let vis_beats = roll_visible_beats(proj, p.zoom_x)
+  let scroll_b = if p.scroll_beats < 0.0 { 0.0 } else { p.scroll_beats }
 
-  // Backdrop
+  // Backdrop, Ruler, Velocity & Sustain lane bands
   rects.push(paint::rect(0.0, 0.0, w, h, color=pal.bg_top))
-  // Ruler bar
   rects.push(paint::rect(0.0, 0.0, w, roll_ruler_h, color=0x101420FFL))
-  // Sustain lane bar
-  rects.push(paint::rect(0.0, h - roll_sustain_h, w, roll_sustain_h, color=0x0C101BFFL))
+  rects.push(paint::rect(0.0, vel_top, w, roll_velocity_h, color=0x0D111DFFL))
+  rects.push(paint::rect(0.0, sus_top, w, roll_sustain_h, color=0x0A0E18FFL))
+  // Gutter headers for Velocity & Sustain lanes
+  rects.push(paint::rect(4.0, vel_top + 6.0, roll_gutter_w - 10.0, 6.0, color=mujica_midi::with_alpha(pal.rh_body, 0.55), corners=(2.0, 2.0, 2.0, 2.0)))
+  rects.push(paint::rect(4.0, sus_top + 8.0, roll_gutter_w - 10.0, 6.0, color=mujica_midi::with_alpha(pal.strike_line, 0.55), corners=(2.0, 2.0, 2.0, 2.0)))
 
   // Pitch lanes + left mini piano keys
   let mut r = 0
@@ -110,7 +230,6 @@ pub fn build_roll_rects(w : Double, h : Double, p : RollRenderParams) -> Array[p
     let lane_col = if is_blk { 0x0A0E18FFL } else { 0x111726FFL }
     rects.push(paint::rect(roll_gutter_w, y, grid_w, row_h, color=lane_col))
 
-    // Mini key in gutter
     let key_col = if is_blk {
       0x1B2030FFL
     } else if pitch == 60 {
@@ -126,80 +245,127 @@ pub fn build_roll_rects(w : Double, h : Double, p : RollRenderParams) -> Array[p
     r += 1
   }
 
-  // Sustain pedal spans in bottom lane
-  let sustain_y = h - roll_sustain_h + 4.0
-  let sustain_bh = roll_sustain_h - 8.0
+  // Tempo change marker badges along ruler
+  let mut ti = 0
+  while ti < proj.tempos.length() {
+    let tp = proj.tempos[ti]
+    let tb = tp.tick.to_double() / ppq.to_double()
+    let tx = roll_gutter_w + ((tb - scroll_b) / vis_beats) * grid_w
+    if tx >= roll_gutter_w && tx <= w {
+      rects.push(paint::rect(tx - 3.0, 3.0, 6.0, 6.0, color=0xFFB838FFL, corners=(3.0, 3.0, 3.0, 3.0)))
+    }
+    ti += 1
+  }
+
+  // CC 64 Sustain pedal spans in bottom lane
+  let spans = mujica_midi::sustain_spans(proj)
   let mut si = 0
-  let mut pedal_start = -1
-  while si < p.project.sustain.length() {
-    let s = p.project.sustain[si]
-    if s.down && pedal_start < 0 {
-      pedal_start = s.tick
-    } else if !s.down && pedal_start >= 0 {
-      let x0 = roll_gutter_w + (pedal_start.to_double() / p.project.ppq.to_double() / total_beats) * grid_w
-      let x1 = roll_gutter_w + (s.tick.to_double() / p.project.ppq.to_double() / total_beats) * grid_w
-      if x1 > x0 + 1.0 {
-        rects.push(paint::rect(x0, sustain_y, x1 - x0, sustain_bh, color=mujica_midi::with_alpha(pal.strike_line, 0.45), corners=(3.0, 3.0, 3.0, 3.0)))
-      }
-      pedal_start = -1
+  while si < spans.length() {
+    let (st, et, peak) = spans[si]
+    let x0 = roll_gutter_w + ((st.to_double() / ppq.to_double() - scroll_b) / vis_beats) * grid_w
+    let x1 = roll_gutter_w + ((et.to_double() / ppq.to_double() - scroll_b) / vis_beats) * grid_w
+    let cx0 = mujica_midi::clamp_f(x0, roll_gutter_w, w)
+    let cx1 = mujica_midi::clamp_f(x1, roll_gutter_w, w)
+    if cx1 > cx0 + 1.0 {
+      let ph = (roll_sustain_h - 8.0) * mujica_midi::clamp_f(peak.to_double() / 127.0, 0.35, 1.0)
+      let py = sus_top + roll_sustain_h - 4.0 - ph
+      rects.push(paint::rect(cx0, py, cx1 - cx0, ph, color=mujica_midi::with_alpha(pal.strike_line, 0.48), corners=(3.0, 3.0, 3.0, 3.0)))
+      rects.push(paint::rect(cx0, py, cx1 - cx0, 2.0, color=pal.strike_line))
     }
     si += 1
   }
 
-  // Project notes
+  // Project notes + Velocity stems
   let mut ni = 0
-  while ni < p.project.notes.length() {
-    let n = p.project.notes[ni]
-    if n.pitch >= roll_pitch_min && n.pitch <= roll_pitch_max {
-      let row_idx = roll_pitch_max - n.pitch
-      let ny = roll_ruler_h + row_idx.to_double() * row_h + 0.8
-      let nh = if row_h > 2.2 { row_h - 1.6 } else { row_h }
-      let nx = roll_gutter_w + (n.start_tick.to_double() / p.project.ppq.to_double() / total_beats) * grid_w
-      let nw_raw = (n.duration_ticks.to_double() / p.project.ppq.to_double() / total_beats) * grid_w
-      let nw = if nw_raw > 5.0 { nw_raw - 1.0 } else { 4.5 }
-      let t0 = mujica_midi::ticks_to_secs(n.start_tick, p.project.ppq, p.project.bpm)
-      let t1 = mujica_midi::ticks_to_secs(n.start_tick + n.duration_ticks, p.project.ppq, p.project.bpm)
-      let is_active = p.pos_secs >= t0 && p.pos_secs < t1
-      let is_rh = mujica_midi::is_right_hand(p.project, n)
-      let muted = !mujica_midi::is_track_audible(p.project, n.track)
-      let base_col = if is_rh { pal.rh_body } else { pal.lh_body }
-      let core_col = if is_rh { pal.rh_core } else { pal.lh_core }
-      let draw_col = if muted {
-        mujica_midi::with_alpha(base_col, 0.25)
-      } else if is_active || n.id == p.selected_note_id {
-        mujica_midi::lerp_color(base_col, core_col, 0.45)
-      } else {
-        base_col
+  while ni < proj.notes.length() {
+    let n = proj.notes[ni]
+    if p.filter_track_id < 0 || n.track == p.filter_track_id {
+      let nb0 = n.start_tick.to_double() / ppq.to_double()
+      let nb_dur = n.duration_ticks.to_double() / ppq.to_double()
+      let nx_raw = roll_gutter_w + ((nb0 - scroll_b) / vis_beats) * grid_w
+      let nw_raw = (nb_dur / vis_beats) * grid_w
+      if nx_raw + nw_raw >= roll_gutter_w && nx_raw <= w {
+        let is_rh = mujica_midi::is_right_hand(proj, n)
+        let tc = mujica_midi::track_color_for_note(proj, n)
+        let (base_col, core_col, _) = resolve_note_colors(pal, p.color_mode, is_rh, tc, n.velocity, false)
+        let muted = !mujica_midi::is_track_audible(proj, n.track)
+        let is_sel = roll_note_selected(p, n.id)
+        let t0 = mujica_midi::project_tick_to_secs(proj, n.start_tick)
+        let t1 = mujica_midi::project_tick_to_secs(proj, n.start_tick + n.duration_ticks)
+        let is_active = p.pos_secs >= t0 && p.pos_secs < t1
+
+        // Velocity bar stem in velocity lane
+        if nx_raw >= roll_gutter_w && nx_raw <= w {
+          let vh = mujica_midi::clamp_f(n.velocity.to_double() / 127.0, 0.08, 1.0) * (roll_velocity_h - 8.0)
+          let vy = vel_top + roll_velocity_h - 4.0 - vh
+          let stem_w = if is_sel { 5.0 } else { 3.5 }
+          let stem_col = if is_sel { core_col } else if muted { mujica_midi::with_alpha(base_col, 0.28) } else { mujica_midi::with_alpha(base_col, 0.85) }
+          rects.push(paint::rect(nx_raw, vy, stem_w, vh, color=stem_col, corners=(1.5, 1.5, 0.0, 0.0)))
+          rects.push(paint::rect(nx_raw - 0.8, vy - 1.5, stem_w + 1.6, 3.0, color=core_col, corners=(1.5, 1.5, 1.5, 1.5)))
+        }
+
+        // Note bar in pitch grid
+        if n.pitch >= roll_pitch_min && n.pitch <= roll_pitch_max {
+          let row_idx = roll_pitch_max - n.pitch
+          let ny = roll_ruler_h + row_idx.to_double() * row_h + 0.8
+          let nh = if row_h > 2.2 { row_h - 1.6 } else { row_h }
+          let cx0 = mujica_midi::clamp_f(nx_raw, roll_gutter_w, w)
+          let cx1 = mujica_midi::clamp_f(nx_raw + (if nw_raw > 5.0 { nw_raw - 1.0 } else { 4.5 }), roll_gutter_w, w)
+          let nw = cx1 - cx0
+          if nw >= 1.5 {
+            let draw_col = if muted {
+              mujica_midi::with_alpha(base_col, 0.25)
+            } else if is_active || is_sel {
+              mujica_midi::lerp_color(base_col, core_col, 0.48)
+            } else {
+              base_col
+            }
+            let rad = mujica_midi::clamp_f(nh * 0.32, 1.5, 4.0)
+            if (is_active || is_sel) && !muted {
+              let rim_col = if is_sel { 0xFFFFFFFFL } else { mujica_midi::with_alpha(core_col, 0.45) }
+              rects.push(paint::rect(cx0 - 1.5, ny - 1.5, nw + 3.0, nh + 3.0, color=rim_col, corners=(rad + 1.5, rad + 1.5, rad + 1.5, rad + 1.5)))
+            }
+            rects.push(paint::rect(cx0, ny, nw, nh, color=draw_col, corners=(rad, rad, rad, rad)))
+            // Subtle right-edge resize grip on selected note
+            if is_sel && nw >= 12.0 {
+              rects.push(paint::rect(cx1 - 4.0, ny + 1.5, 2.5, if nh > 3.0 { nh - 3.0 } else { nh }, color=0x0B0E18CCL, corners=(1.0, 1.0, 1.0, 1.0)))
+            }
+          }
+        }
       }
-      let rad = mujica_midi::clamp_f(nh * 0.32, 1.5, 4.0)
-      if is_active && !muted {
-        rects.push(paint::rect(nx - 2.0, ny - 2.0, nw + 4.0, nh + 4.0, color=mujica_midi::with_alpha(core_col, 0.35), corners=(rad + 2.0, rad + 2.0, rad + 2.0, rad + 2.0)))
-      }
-      rects.push(paint::rect(nx, ny, nw, nh, color=draw_col, corners=(rad, rad, rad, rad)))
     }
     ni += 1
   }
 
-  // Playhead handle + luminous bar
-  let pos_beats = mujica_midi::secs_to_ticks(p.pos_secs, p.project.ppq, p.project.bpm).to_double() / p.project.ppq.to_double()
-  let px = roll_gutter_w + mujica_midi::clamp_f(pos_beats / total_beats, 0.0, 1.0) * grid_w
-  rects.push(paint::rect(px - 5.0, 4.0, 10.0, 14.0, color=pal.strike_line, corners=(3.0, 3.0, 5.0, 5.0)))
-  rects.push(paint::rect(px - 1.0, roll_ruler_h, 2.0, grid_h + roll_sustain_h, color=mujica_midi::with_alpha(pal.strike_line, 0.92)))
+  // Playhead handle + luminous vertical cursor (Tempo-Map synchronized)
+  let pos_tick = mujica_midi::project_secs_to_tick(proj, p.pos_secs)
+  let pos_beats = pos_tick.to_double() / ppq.to_double()
+  let px = roll_gutter_w + ((pos_beats - scroll_b) / vis_beats) * grid_w
+  if px >= roll_gutter_w && px <= w {
+    rects.push(paint::rect(px - 5.0, 4.0, 10.0, 14.0, color=pal.strike_line, corners=(3.0, 3.0, 5.0, 5.0)))
+    rects.push(paint::rect(px - 1.0, roll_ruler_h, 2.0, grid_h + bottom_lanes_h, color=mujica_midi::with_alpha(pal.strike_line, 0.92)))
+  }
 
   rects
 }
 
 pub fn build_roll_lines(w : Double, h : Double, p : RollRenderParams) -> Array[paint::Line] {
   let lines : Array[paint::Line] = []
-  if w < 80.0 || h < 80.0 {
+  let bottom_lanes_h = roll_velocity_h + roll_sustain_h
+  if w < 80.0 || h < roll_ruler_h + bottom_lanes_h + 24.0 {
     return lines
   }
+  let proj = p.project
   let pal = mujica_midi::theme_palette(p.theme)
   let grid_w = w - roll_gutter_w
-  let grid_h = h - roll_ruler_h - roll_sustain_h
+  let grid_h = h - roll_ruler_h - bottom_lanes_h
+  let vel_top = roll_ruler_h + grid_h
+  let sus_top = vel_top + roll_velocity_h
   let rows = roll_pitch_max - roll_pitch_min + 1
   let row_h = grid_h / rows.to_double()
-  let total_beats = roll_total_beats(p.project)
+  let vis_beats = roll_visible_beats(proj, p.zoom_x)
+  let scroll_b = if p.scroll_beats < 0.0 { 0.0 } else { p.scroll_beats }
+  let beats_per_bar = if proj.time_sig_num > 0 { proj.time_sig_num } else { 4 }
 
   // Horizontal C-octave dividers
   let mut r = 0
@@ -213,17 +379,22 @@ pub fn build_roll_lines(w : Double, h : Double, p : RollRenderParams) -> Array[p
   }
 
   // Vertical beat & bar grid lines
-  let max_b = total_beats.ceil().to_int()
-  let mut b = 0
-  while b <= max_b {
-    let x = roll_gutter_w + (b.to_double() / total_beats) * grid_w
-    let is_bar = b % 4 == 0
-    let col = if is_bar { pal.grid_octave } else { pal.grid_bar }
-    lines.push(paint::line([(x, roll_ruler_h), (x, roll_ruler_h + grid_h)], width=if is_bar { 1.1 } else { 0.7 }, color=col))
+  let first_b = scroll_b.floor().to_int()
+  let last_b = (scroll_b + vis_beats).ceil().to_int()
+  let mut b = first_b
+  while b <= last_b {
+    let x = roll_gutter_w + ((b.to_double() - scroll_b) / vis_beats) * grid_w
+    if x >= roll_gutter_w && x <= w {
+      let is_bar = ((b % beats_per_bar) + beats_per_bar) % beats_per_bar == 0
+      let col = if is_bar { pal.grid_octave } else { pal.grid_bar }
+      lines.push(paint::line([(x, roll_ruler_h), (x, h)], width=if is_bar { 1.1 } else { 0.7 }, color=col))
+    }
     b += 1
   }
 
-  // Gutter divider
+  // Lane dividers + gutter divider
+  lines.push(paint::line([(0.0, vel_top), (w, vel_top)], width=1.0, color=0xFFFFFF28L))
+  lines.push(paint::line([(0.0, sus_top), (w, sus_top)], width=1.0, color=0xFFFFFF24L))
   lines.push(paint::line([(roll_gutter_w, 0.0), (roll_gutter_w, h)], width=1.0, color=0xFFFFFF24L))
   lines
 }

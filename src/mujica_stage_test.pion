@@ -1,8 +1,10 @@
-// Unit tests for mujica_stage: 88-key layout, GPU Perform Stage emitters, and Piano Roll geometry.
+// Unit tests for mujica_stage v0.2.0: 88-key & WYSIWYG aspect framing, GPU Perform Stage
+// (themes, color modes, live 4s trails, sustain wash), Piano Roll (zoom, resize, velocity, CC 64),
+// and Tracks arrangement timeline.
 
 import "mujica_midi"
 
-test "88-key piano layout geometry and black-over-white hit-testing" {
+test "88-key piano layout, WYSIWYG aspect viewport, and QWERTY helpers" {
   let w = 1040.0
   let h = 120.0
   let (ax, aw, ah, a_blk) = key_rect(21, w, h)
@@ -23,12 +25,28 @@ test "88-key piano layout geometry and black-over-white hit-testing" {
     None => debug_assert(false, "C#4 hit must succeed")
   }
 
+  // 9:16 portrait stage inside 1280x720 canvas is centered horizontally
+  let (vx, _, vw, vh) = stage_viewport_rect(1280.0, 720.0, mujica_midi::AspectPreset::Portrait9x16, true)
+  debug_assert(vx > 300.0 && vw < vh, "9:16 portrait pillarboxed inside landscape window")
+
+  // Keyboard hit outside pillarbox returns None; inside pillarbox returns a valid pitch
+  debug_assert(
+    hit_test_stage_keyboard(10.0, 700.0, 1280.0, 720.0, mujica_midi::AspectPreset::Portrait9x16, true) == None,
+    "pillarbox matte click returns None",
+  )
+  match hit_test_stage_keyboard(640.0, 690.0, 1280.0, 720.0, mujica_midi::AspectPreset::Portrait9x16, true) {
+    Some(p) => debug_assert(p >= 21 && p <= 108, "center portrait keyboard hit valid")
+    None => debug_assert(false, "center portrait keyboard click must hit a key")
+  }
+
   debug_assert(qwerty_to_semitone(1097) == Some(0), "web 'a' -> C")
   debug_assert(qwerty_to_semitone(75) == Some(12), "native 'K' -> C+1")
+  debug_assert(qwerty_octave_delta(122) == -1 && qwerty_octave_delta(1088) == 1, "Z/X octave shifts")
+  debug_assert(is_sustain_key(118) && is_sustain_key(9) && is_record_key(114), "sustain & record shortcuts")
   debug_assert(is_space_key(1032) && is_space_key(32), "space key recognized")
 }
 
-test "stage and roll render emitters produce valid GPU primitives across themes" {
+test "stage renders across themes, color modes, aspects, live trails, and sustain wash" {
   let proj = mujica_midi::demo_by_index(0)
   let themes = [
     mujica_midi::StageTheme::Obsidian,
@@ -36,36 +54,100 @@ test "stage and roll render emitters produce valid GPU primitives across themes"
     mujica_midi::StageTheme::Ember,
     mujica_midi::StageTheme::Aurora,
   ]
+  let modes = [
+    mujica_midi::VisualColorMode::ByHand,
+    mujica_midi::VisualColorMode::ByTrack,
+    mujica_midi::VisualColorMode::ByVelocity,
+  ]
+  let live = [
+    mujica_midi::LiveNote::{
+      id: 1,
+      pitch: 60,
+      velocity: 110,
+      start_secs: 2.0,
+      released_secs: -1.0,
+      is_right: true,
+      track_color: 0,
+    },
+    mujica_midi::LiveNote::{
+      id: 2,
+      pitch: 64,
+      velocity: 95,
+      start_secs: 1.5,
+      released_secs: 2.1,
+      is_right: true,
+      track_color: 0,
+    },
+  ]
+
   let mut i = 0
   while i < themes.length() {
     let sp = StageRenderParams::{
       project: proj,
-      pos_secs: 2.35,
       theme: themes[i],
+      aspect: if i % 2 == 0 { mujica_midi::AspectPreset::Landscape16x9 } else { mujica_midi::AspectPreset::Portrait9x16 },
+      enforce_aspect: i % 2 == 1,
+      color_mode: modes[i % 3],
+      pos_secs: 2.35,
       bloom: 1.15,
-      particles_on: true,
-      live_pitch: 60,
-      live_age: 0.1,
+      glow: 1.1,
+      particles: 1.2,
       lookahead_secs: 3.0,
+      show_sustain_wash: true,
+      live_notes: live,
+      live_sustain: true,
+      is_recording: i == 2,
+      now_secs: 2.35,
     }
     let rects = build_stage_rects(1280.0, 720.0, sp)
     let lines = build_stage_lines(1280.0, 720.0, sp)
-    debug_assert(rects.length() > 120, "stage emits backdrop, aurora, ribbons, and 88 keys")
-    debug_assert(lines.length() > 5, "stage emits octave guides")
+    debug_assert(rects.length() > 140, "stage emits backdrop, aurora, sustain wash, live trails, and 88 keys")
+    debug_assert(lines.length() > 8, "stage emits octave and tempo-mapped beat guides")
     i += 1
   }
+}
 
+test "piano roll emits velocity & CC 64 lanes and hit-tests ruler, notes, velocity, and sustain" {
+  let proj = mujica_midi::demo_by_index(0)
   let rp = RollRenderParams::{
     project: proj,
-    pos_secs: 2.35,
     theme: mujica_midi::StageTheme::Concert,
-    selected_note_id: -1,
+    color_mode: mujica_midi::VisualColorMode::ByTrack,
+    pos_secs: 2.35,
+    selected_note_id: proj.notes[0].id,
+    selected_note_ids: [proj.notes[0].id, proj.notes[1].id],
+    zoom_x: 1.5,
+    scroll_beats: 0.0,
+    grid_div: 4,
+    filter_track_id: -1,
   }
   let r_rects = build_roll_rects(1280.0, 720.0, rp)
   let r_lines = build_roll_lines(1280.0, 720.0, rp)
-  debug_assert(r_rects.length() > 50, "roll emits piano grid, sustain lane, and notes")
-  debug_assert(r_lines.length() > 20, "roll emits pitch and beat grid lines")
+  debug_assert(r_rects.length() > 80, "roll emits grid, tempo markers, notes, velocity stems, and CC 64 spans")
+  debug_assert(r_lines.length() > 20, "roll emits pitch, beat, and lane dividers")
 
-  let (kind, tick, _) = roll_hit_test(120.0, 8.0, 1280.0, 720.0, proj)
-  debug_assert(kind == 0 && tick > 0, "clicking top ruler returns seek hit")
+  let (k_ruler, tick_r, _) = roll_hit_test_ex(200.0, 10.0, 1280.0, 720.0, rp)
+  debug_assert(k_ruler == 0 && tick_r > 0, "ruler click returns seek hit")
+
+  let (k_sus, tick_s, val_s) = roll_hit_test_ex(240.0, 708.0, 1280.0, 720.0, rp)
+  debug_assert(k_sus == 5 && tick_s >= 0 && (val_s == 0 || val_s == 127), "sustain lane click toggles CC 64")
+}
+
+test "tracks timeline emits tempo strip, track lanes, region clips, and hit-tests cleanly" {
+  let proj = mujica_midi::demo_by_index(2)
+  let tp = default_tracks_params(proj, 1.5, 0, proj.regions[0].id)
+  let rects = build_tracks_rects(1280.0, 640.0, tp)
+  let lines = build_tracks_lines(1280.0, 640.0, tp)
+  debug_assert(rects.length() > 30, "tracks canvas emits tempo segments, lanes, regions, and note previews")
+  debug_assert(lines.length() > 8, "tracks canvas emits bar grid and track dividers")
+
+  let (k_ruler, t_r, _) = tracks_hit_test(240.0, 10.0, 1280.0, 640.0, tp)
+  debug_assert(k_ruler == 0 && t_r > 0, "tracks ruler scrub")
+
+  let (k_tempo, _, bpm_t) = tracks_hit_test(240.0, 36.0, 1280.0, 640.0, tp)
+  debug_assert(k_tempo == 3 && bpm_t >= 40 && bpm_t <= 240, "tempo strip hit returns valid BPM")
+
+  let (k_reg, reg_id, tr_id) = tracks_hit_test(120.0, 80.0, 1280.0, 640.0, tp)
+  debug_assert((k_reg == 1 && reg_id >= 0) || k_reg == 2, "track lane click hits region or track")
+  debug_assert(tr_id == 0, "first row maps to track 0")
 }
