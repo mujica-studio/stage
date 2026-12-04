@@ -1,0 +1,348 @@
+// GPU-rendered High-Density Step Sequencer Canvas (Logic Pro Slate Dark style):
+// - 8 color-coded rows x 16 steps grouped in 4 beats
+// - Velocity-shaded step pads (0 = off, 1..127 = active with accent ring >= 112)
+// - Bottom interactive per-step velocity bar sub-lane for the selected row
+// - Live cyan playhead column synchronized with transport position.
+
+import "paint"
+import "mujica_midi"
+
+pub let seq_gutter_w : Double = 92.0
+pub let seq_header_h : Double = 22.0
+pub let seq_vel_h : Double = 52.0
+pub let seq_rows : Int = 8
+pub let seq_steps : Int = 16
+
+pub struct StepSeqRenderParams {
+  pub velocities : Array[Int] // length 8 * 16 = 128 (row * 16 + step), 0 = off
+  pub row_pitches : Array[Int] // length 8
+  pub selected_row : Int
+  pub active_step : Int // -1 when stopped, 0..15 while playing
+  pub step_div : Int // 4 = 1/16, 2 = 1/8
+}
+
+pub fn step_seq_row_color(row : Int) -> Int64 {
+  match row % 8 {
+    0 => 0xE06C75FFL // Kick — warm rose
+    1 => 0xE5A052FFL // Snare — amber
+    2 => 0xD8C45AFFL // Closed HH — gold
+    3 => 0x52C98AFFL // Open HH — emerald
+    4 => 0x4EA3F1FFL // Bass — sky blue
+    5 => 0x5FB5D6FFL // Chord 1 — cyan
+    6 => 0x9B7AE6FFL // Chord 2 — violet
+    _ => 0xC678DDFFL // Lead — orchid
+  }
+}
+
+pub fn step_seq_row_name(row : Int) -> String {
+  match row {
+    0 => "Kick · C2"
+    1 => "Snare · D2"
+    2 => "CHH · F#2"
+    3 => "OHH · A#2"
+    4 => "Bass · C3"
+    5 => "Pad · E3"
+    6 => "Pad · G3"
+    _ => "Lead · C4"
+  }
+}
+
+pub fn step_seq_default_pitches() -> Array[Int] {
+  [36, 38, 42, 46, 48, 52, 55, 60]
+}
+
+pub fn step_seq_preset_pattern(preset : Int) -> Array[Int] {
+  let out : Array[Int] = []
+  let mut i = 0
+  while i < seq_rows * seq_steps {
+    out.push(0)
+    i += 1
+  }
+  if preset == 0 {
+    // Classic 4/4 Studio Groove
+    let kicks = [0, 4, 8, 12]
+    for s in kicks { out[0 * 16 + s] = 116 }
+    let snares = [4, 12]
+    for s in snares { out[1 * 16 + s] = 108 }
+    let mut s = 0
+    while s < 16 {
+      if s % 2 == 0 { out[2 * 16 + s] = if s % 4 == 0 { 96 } else { 72 } }
+      s += 1
+    }
+    out[3 * 16 + 14] = 92
+    let bass = [0, 3, 6, 8, 11, 14]
+    for b in bass { out[4 * 16 + b] = 98 }
+    out[5 * 16 + 0] = 84
+    out[5 * 16 + 8] = 84
+    out[6 * 16 + 0] = 82
+    out[6 * 16 + 8] = 82
+    out[7 * 16 + 2] = 94
+    out[7 * 16 + 10] = 104
+    out[7 * 16 + 15] = 88
+  } else if preset == 1 {
+    // Broken Piano Arpeggio (16th Ostinato)
+    out[0 * 16 + 0] = 104
+    out[0 * 16 + 8] = 98
+    out[4 * 16 + 0] = 96
+    out[4 * 16 + 4] = 88
+    out[4 * 16 + 8] = 96
+    out[4 * 16 + 12] = 90
+    out[5 * 16 + 1] = 82
+    out[5 * 16 + 5] = 84
+    out[5 * 16 + 9] = 82
+    out[5 * 16 + 13] = 86
+    out[6 * 16 + 2] = 86
+    out[6 * 16 + 6] = 88
+    out[6 * 16 + 10] = 86
+    out[6 * 16 + 14] = 92
+    out[7 * 16 + 3] = 100
+    out[7 * 16 + 7] = 94
+    out[7 * 16 + 11] = 106
+    out[7 * 16 + 15] = 96
+  } else if preset == 2 {
+    // Nocturne 3/4 Pulse (12-step phrasing inside 16)
+    out[0 * 16 + 0] = 106
+    out[0 * 16 + 6] = 96
+    out[0 * 16 + 12] = 102
+    out[2 * 16 + 2] = 74
+    out[2 * 16 + 4] = 70
+    out[2 * 16 + 8] = 74
+    out[2 * 16 + 10] = 70
+    out[4 * 16 + 0] = 94
+    out[5 * 16 + 2] = 78
+    out[6 * 16 + 4] = 80
+    out[7 * 16 + 6] = 98
+    out[6 * 16 + 8] = 78
+    out[5 * 16 + 10] = 76
+  }
+  out
+}
+
+fn seq_vel_at(p : StepSeqRenderParams, row : Int, step : Int) -> Int {
+  let idx = row * seq_steps + step
+  if idx >= 0 && idx < p.velocities.length() { p.velocities[idx] } else { 0 }
+}
+
+fn seq_tint(rgb_col : Int64, alpha_byte : Int64) -> Int64 {
+  let rgb = (rgb_col >> 8L) & 0xFFFFFFL
+  let a = if alpha_byte < 0L { 0L } else if alpha_byte > 255L { 255L } else { alpha_byte }
+  (rgb << 8L) | a
+}
+
+/// Hit-test a pointer click on the Step Sequencer canvas.
+/// Returns `(kind, a, b)`:
+/// - `(0, row, 0)`       : row gutter click (select row)
+/// - `(1, row, step)`    : pad cell click (toggle/cycle step)
+/// - `(2, step, vel)`    : velocity bar click (set velocity 1..127 on selected row)
+/// - `(-1, 0, 0)`        : outside
+pub fn step_seq_hit_test(
+  px : Double,
+  py : Double,
+  w : Double,
+  h : Double,
+) -> (Int, Int, Int) {
+  let grid_w = w - seq_gutter_w - 8.0
+  let grid_h = h - seq_header_h - seq_vel_h - 6.0
+  if grid_w < 32.0 || grid_h < 32.0 {
+    return (-1, 0, 0)
+  }
+  let row_h = grid_h / seq_rows.to_double()
+  let cell_w = grid_w / seq_steps.to_double()
+
+  // Row gutter
+  if px >= 0.0 && px < seq_gutter_w && py >= seq_header_h && py < seq_header_h + grid_h {
+    let r = mujica_midi::clamp_int(((py - seq_header_h) / row_h).floor().to_int(), 0, seq_rows - 1)
+    return (0, r, 0)
+  }
+
+  // Pad grid
+  if px >= seq_gutter_w && px < seq_gutter_w + grid_w && py >= seq_header_h && py < seq_header_h + grid_h {
+    let r = mujica_midi::clamp_int(((py - seq_header_h) / row_h).floor().to_int(), 0, seq_rows - 1)
+    let st = mujica_midi::clamp_int(((px - seq_gutter_w) / cell_w).floor().to_int(), 0, seq_steps - 1)
+    return (1, r, st)
+  }
+
+  // Velocity sub-lane
+  let vel_top = seq_header_h + grid_h + 6.0
+  if px >= seq_gutter_w && px < seq_gutter_w + grid_w && py >= vel_top && py < h {
+    let st = mujica_midi::clamp_int(((px - seq_gutter_w) / cell_w).floor().to_int(), 0, seq_steps - 1)
+    let frac = mujica_midi::clamp_f(1.0 - (py - vel_top) / (h - vel_top), 0.08, 1.0)
+    let vel = mujica_midi::clamp_int((frac * 127.0).round().to_int(), 16, 127)
+    return (2, st, vel)
+  }
+
+  (-1, 0, 0)
+}
+
+fn seq_r(x : Double, y : Double, w : Double, h : Double, col : Int64, rad : Double = 0.0) -> paint::Rect {
+  if rad > 0.0 {
+    paint::rect(x, y, w, h, color=col, corners=(rad, rad, rad, rad))
+  } else {
+    paint::rect(x, y, w, h, color=col)
+  }
+}
+
+fn seq_l(x0 : Double, y0 : Double, x1 : Double, y1 : Double, col : Int64, w : Double = 1.0) -> paint::Line {
+  paint::line([(x0, y0), (x1, y1)], width=w, color=col)
+}
+
+pub fn build_step_seq_rects(w : Double, h : Double, p : StepSeqRenderParams) -> Array[paint::Rect] {
+  let out : Array[paint::Rect] = []
+  if w < 120.0 || h < 90.0 {
+    return out
+  }
+  let grid_w = w - seq_gutter_w - 8.0
+  let grid_h = h - seq_header_h - seq_vel_h - 6.0
+  if grid_w < 32.0 || grid_h < 32.0 {
+    return out
+  }
+  let row_h = grid_h / seq_rows.to_double()
+  let cell_w = grid_w / seq_steps.to_double()
+  let vel_top = seq_header_h + grid_h + 6.0
+
+  // Base background
+  out.push(seq_r(0.0, 0.0, w, h, 0x16191EFFL))
+  // Header strip
+  out.push(seq_r(0.0, 0.0, w, seq_header_h, 0x1F2329FFL))
+  // Left gutter
+  out.push(seq_r(0.0, seq_header_h, seq_gutter_w, grid_h, 0x1C2026FFL))
+  // Velocity lane background
+  out.push(seq_r(0.0, vel_top, w, seq_vel_h, 0x13161BFFL))
+
+  // Beat group column shading (4-step groups) + active playhead column
+  let mut st = 0
+  while st < seq_steps {
+    let cx = seq_gutter_w + st.to_double() * cell_w
+    let is_beat_a = (st / 4) % 2 == 0
+    if is_beat_a {
+      out.push(seq_r(cx, seq_header_h, cell_w, grid_h, 0x1A1E24FFL))
+    }
+    // Header step indicator pill
+    let is_head = st == p.active_step
+    let pill_col = if is_head {
+      0x3B8EEAFFL
+    } else if st % 4 == 0 {
+      0x3E4654FFL
+    } else {
+      0x272C35FFL
+    }
+    out.push(seq_r(cx + 3.0, 6.0, cell_w - 6.0, 10.0, pill_col, rad=2.0))
+    if is_head {
+      out.push(seq_r(cx, seq_header_h, cell_w, grid_h + 6.0 + seq_vel_h, 0x3B8EEA18L))
+    }
+    st += 1
+  }
+
+  // 8 Rows: gutter indicator + 16 step pads
+  let mut r = 0
+  while r < seq_rows {
+    let ry = seq_header_h + r.to_double() * row_h
+    let row_col = step_seq_row_color(r)
+    let is_sel = r == p.selected_row
+
+    // Gutter highlight & color accent bar
+    if is_sel {
+      out.push(seq_r(0.0, ry, seq_gutter_w, row_h, 0x242C38FFL))
+    }
+    out.push(seq_r(0.0, ry + 1.0, 3.0, row_h - 2.0, row_col))
+    // Compact pitch meter bar inside gutter
+    out.push(seq_r(10.0, ry + row_h * 0.5 - 3.5, 7.0, 7.0, seq_tint(row_col, if is_sel { 255L } else { 180L }), rad=3.5))
+    // Visual row name placeholder bar (clean geometric rhythm block in gutter)
+    let bar_len = 28.0 + ((r * 13) % 26).to_double()
+    out.push(seq_r(24.0, ry + row_h * 0.5 - 2.0, bar_len, 4.0, if is_sel { 0xE4E7EC99L } else { 0x9BA3B055L }, rad=1.5))
+
+    let mut s = 0
+    while s < seq_steps {
+      let cx = seq_gutter_w + s.to_double() * cell_w
+      let pad_x = cx + 2.5
+      let pad_y = ry + 2.5
+      let pad_w = cell_w - 5.0
+      let pad_h = row_h - 5.0
+      let vel = seq_vel_at(p, r, s)
+      if vel > 0 {
+        let frac = mujica_midi::clamp_f(vel.to_double() / 127.0, 0.25, 1.0)
+        let alpha = (110.0 + frac * 145.0).round().to_int().to_int64()
+        out.push(seq_r(pad_x, pad_y, pad_w, pad_h, seq_tint(row_col, alpha), rad=2.5))
+        // Inner velocity fill highlight on top edge
+        let top_h = if pad_h > 6.0 { 2.0 } else { 1.0 }
+        out.push(seq_r(pad_x + 1.0, pad_y + 1.0, pad_w - 2.0, top_h, 0xFFFFFF44L, rad=1.0))
+        if vel >= 112 {
+          // Accent dot in center
+          out.push(seq_r(pad_x + pad_w * 0.5 - 2.0, pad_y + pad_h * 0.5 - 2.0, 4.0, 4.0, 0xFFFFFFFFL, rad=2.0))
+        }
+      } else {
+        let empty_bg = if (s / 4) % 2 == 0 { 0x222730FFL } else { 0x1D2129FFL }
+        out.push(seq_r(pad_x, pad_y, pad_w, pad_h, empty_bg, rad=2.5))
+      }
+      s += 1
+    }
+    r += 1
+  }
+
+  // Velocity sub-lane bars for selected row
+  let sel_r = mujica_midi::clamp_int(p.selected_row, 0, seq_rows - 1)
+  let sel_col = step_seq_row_color(sel_r)
+  let bar_max_h = seq_vel_h - 10.0
+  let mut vs = 0
+  while vs < seq_steps {
+    let cx = seq_gutter_w + vs.to_double() * cell_w
+    let vel = seq_vel_at(p, sel_r, vs)
+    if vel > 0 {
+      let bh = mujica_midi::clamp_f(vel.to_double() / 127.0, 0.1, 1.0) * bar_max_h
+      let bx = cx + cell_w * 0.5 - 4.0
+      let by = vel_top + seq_vel_h - 4.0 - bh
+      out.push(seq_r(bx, by, 8.0, bh, seq_tint(sel_col, 220L), rad=1.5))
+      out.push(seq_r(bx - 1.0, by - 2.0, 10.0, 3.0, 0xFFFFFFFFL, rad=1.5))
+    } else {
+      let bx = cx + cell_w * 0.5 - 3.0
+      out.push(seq_r(bx, vel_top + seq_vel_h - 6.0, 6.0, 2.0, 0x2E343EFFL, rad=1.0))
+    }
+    vs += 1
+  }
+
+  out
+}
+
+pub fn build_step_seq_lines(w : Double, h : Double, p : StepSeqRenderParams) -> Array[paint::Line] {
+  let out : Array[paint::Line] = []
+  if w < 120.0 || h < 90.0 {
+    return out
+  }
+  let grid_w = w - seq_gutter_w - 8.0
+  let grid_h = h - seq_header_h - seq_vel_h - 6.0
+  if grid_w < 32.0 || grid_h < 32.0 {
+    return out
+  }
+  let row_h = grid_h / seq_rows.to_double()
+  let cell_w = grid_w / seq_steps.to_double()
+  let vel_top = seq_header_h + grid_h + 6.0
+
+  // Header & velocity divider lines
+  out.push(seq_l(0.0, seq_header_h, w, seq_header_h, 0x323842FFL))
+  out.push(seq_l(0.0, vel_top, w, vel_top, 0x323842FFL))
+  out.push(seq_l(seq_gutter_w, 0.0, seq_gutter_w, h, 0x323842FFL))
+
+  // Horizontal row hairlines
+  let mut r = 1
+  while r < seq_rows {
+    let y = seq_header_h + r.to_double() * row_h
+    out.push(seq_l(0.0, y, w, y, 0x232830FFL))
+    r += 1
+  }
+
+  // Beat dividers every 4 steps
+  let mut b = 4
+  while b < seq_steps {
+    let x = seq_gutter_w + b.to_double() * cell_w
+    out.push(seq_l(x, seq_header_h, x, h, 0x38404DFFL))
+    b += 4
+  }
+
+  // Playhead line
+  if p.active_step >= 0 && p.active_step < seq_steps {
+    let px = seq_gutter_w + p.active_step.to_double() * cell_w + 1.0
+    out.push(seq_l(px, 0.0, px, h, 0x5CC8F8FFL, w=1.5))
+  }
+
+  out
+}

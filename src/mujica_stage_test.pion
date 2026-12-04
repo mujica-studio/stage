@@ -174,3 +174,56 @@ test "channel strip vertical fader, stereo peak meter, mini EQ, and velocity gra
   let v_bot = hit_test_channel_fader(170.0, 180.0)
   debug_assert(v_top > 0.9 && v_bot < 0.1, "fader Y hit mapping")
 }
+
+test "step sequencer emits 8x16 pads, velocity bars, and hit-tests cells cleanly" {
+  let pat = step_seq_preset_pattern(0)
+  debug_assert(pat.length() == 128, "8x16 step matrix")
+  let p = StepSeqRenderParams::{
+    velocities: pat,
+    row_pitches: step_seq_default_pitches(),
+    selected_row: 0,
+    active_step: 4,
+    step_div: 4,
+  }
+  let rects = build_step_seq_rects(960.0, 260.0, p)
+  let lines = build_step_seq_lines(960.0, 260.0, p)
+  debug_assert(rects.length() > 140, "step sequencer renders header, gutter, 128 pads, and velocity lane")
+  debug_assert(lines.length() > 10, "step sequencer emits row hairlines, beat bars, and playhead")
+  let (k_row, r0, _) = step_seq_hit_test(30.0, 40.0, 960.0, 260.0)
+  debug_assert(k_row == 0 && r0 == 0, "gutter hit selects row")
+  let (k_pad, r1, st1) = step_seq_hit_test(seq_gutter_w + 10.0, seq_header_h + 10.0, 960.0, 260.0)
+  debug_assert(k_pad == 1 && r1 == 0 && st1 == 0, "pad hit maps to (0, 0)")
+  let (k_vel, vst, vval) = step_seq_hit_test(seq_gutter_w + 10.0, 240.0, 960.0, 260.0)
+  debug_assert(k_vel == 2 && vst == 0 && vval >= 16 && vval <= 127, "velocity lane click returns valid velocity")
+}
+
+test "grand staff score renders treble/bass staves, accidentals, ledger lines, and exports MusicXML" {
+  let proj = mujica_midi::demo_by_index(0)
+  let (d_c4, a_c4) = midi_to_diatonic(60, false)
+  debug_assert(d_c4 == 0 && a_c4 == 0, "C4 is diatonic step 0 natural")
+  let (d_cs4, a_cs4) = midi_to_diatonic(61, false)
+  debug_assert(d_cs4 == 0 && a_cs4 == 1, "C#4 is sharp")
+  let (d_eb4, a_eb4) = midi_to_diatonic(63, true)
+  debug_assert(d_eb4 == 2 && a_eb4 == -1, "Eb4 is flat")
+
+  let sp = ScoreRenderParams::{
+    project: proj,
+    pos_secs: 1.5,
+    selected_note_id: proj.notes[0].id,
+    staff_mode: 0,
+    key_sig_idx: 1,
+    zoom_x: 1.0,
+    scroll_beats: 0.0,
+  }
+  let rects = build_score_rects(960.0, 260.0, sp)
+  let lines = build_score_lines(960.0, 260.0, sp)
+  debug_assert(rects.length() > 20, "score emits paper card, bar markers, noteheads, and playhead")
+  debug_assert(lines.length() > 30, "score emits 5+5 staff lines, clefs, barlines, stems, ledger lines")
+
+  let (k_seek, tick_s, _) = score_hit_test(240.0, 10.0, 960.0, 260.0, sp)
+  debug_assert(k_seek == 0 && tick_s >= 0, "score ruler click seeks playhead")
+
+  let xml = encode_musicxml(proj)
+  debug_assert(xml.contains("<score-partwise version=\"4.0\">"), "valid MusicXML 4.0 root")
+  debug_assert(xml.contains("<staves>2</staves>") && xml.contains("<note>"), "Grand Staff MusicXML notes")
+}

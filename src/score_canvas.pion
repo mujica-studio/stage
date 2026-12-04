@@ -1,0 +1,525 @@
+// GPU-rendered Real-Time Grand Staff Score (Sheet Music) Editor Canvas + MusicXML 4.0 Exporter:
+// - Authentic Grand Staff (5-line Treble clef + 5-line Bass clef + left system brace)
+// - Measure barlines, beat grid ticks, diatonic pitch mapping with ledger lines (C4 & extensions)
+// - Sharp/Flat accidental vector glyphs, filled/hollow noteheads, automatic stems & eighth flags
+// - Live cyan playhead cursor & click-to-select/seek hit-testing
+// - Standards-compliant MusicXML 4.0 (`<score-partwise>`) generator for Verovio / MuseScore.
+
+import "paint"
+import "mujica_midi"
+
+pub let score_left_margin : Double = 58.0
+pub let score_ruler_h : Double = 22.0
+
+pub struct ScoreRenderParams {
+  pub project : mujica_midi::Project
+  pub pos_secs : Double
+  pub selected_note_id : Int
+  pub staff_mode : Int // 0 = Grand Staff, 1 = Treble Only, 2 = Bass Only
+  pub key_sig_idx : Int // 0 = C, 1 = Eb (-3), 2 = C#m (+4), 3 = G (+1)
+  pub zoom_x : Double
+  pub scroll_beats : Double
+}
+
+/// Convert a MIDI pitch (0..127) into `(diatonic_step_from_C4, accidental)`:
+/// - `diatonic_step_from_C4`: C4 = 0, D4 = 1, E4 = 2, F4 = 3, G4 = 4, A4 = 5, B4 = 6, C5 = 7, B3 = -1 ...
+/// - `accidental`: 0 = natural, 1 = sharp, -1 = flat (follows key signature preference)
+pub fn midi_to_diatonic(pitch : Int, prefer_flats : Bool) -> (Int, Int) {
+  let octave = pitch / 12 - 1 // C4 (60) -> octave 4
+  let pc = pitch % 12
+  let (deg, acc) = if prefer_flats {
+    match pc {
+      0 => (0, 0)
+      1 => (1, -1) // Db
+      2 => (1, 0)
+      3 => (2, -1) // Eb
+      4 => (2, 0)
+      5 => (3, 0)
+      6 => (4, -1) // Gb
+      7 => (4, 0)
+      8 => (5, -1) // Ab
+      9 => (5, 0)
+      10 => (6, -1) // Bb
+      _ => (6, 0)
+    }
+  } else {
+    match pc {
+      0 => (0, 0)
+      1 => (0, 1) // C#
+      2 => (1, 0)
+      3 => (1, 1) // D#
+      4 => (2, 0)
+      5 => (3, 0)
+      6 => (3, 1) // F#
+      7 => (4, 0)
+      8 => (4, 1) // G#
+      9 => (5, 0)
+      10 => (5, 1) // A#
+      _ => (6, 0)
+    }
+  }
+  ((octave - 4) * 7 + deg, acc)
+}
+
+fn score_prefer_flats(key_sig_idx : Int) -> Bool {
+  key_sig_idx == 1
+}
+
+fn score_visible_beats(proj : mujica_midi::Project, zoom_x : Double) -> Double {
+  let dur_ticks = mujica_midi::project_duration_ticks(proj)
+  let ppq = if proj.ppq > 0 { proj.ppq.to_double() } else { 480.0 }
+  let total = dur_ticks.to_double() / ppq
+  let base = if total < 16.0 { 16.0 } else { total + 1.0 }
+  let z = mujica_midi::clamp_f(zoom_x, 0.5, 4.0)
+  let vis = base / z
+  if vis < 8.0 { 8.0 } else if vis > 32.0 { 32.0 } else { vis }
+}
+
+fn score_staff_geometry(h : Double, staff_mode : Int) -> (Double, Double, Double) {
+  // Returns `(treble_bottom_E4_y, bass_bottom_G2_y, line_spacing)`
+  let usable_h = h - score_ruler_h - 14.0
+  let spacing = mujica_midi::clamp_f(usable_h / 18.0, 7.5, 11.5)
+  if staff_mode == 1 {
+    let mid = score_ruler_h + usable_h * 0.58
+    (mid, -1000.0, spacing)
+  } else if staff_mode == 2 {
+    let mid = score_ruler_h + usable_h * 0.58
+    (-1000.0, mid, spacing)
+  } else {
+    let treble_e4 = score_ruler_h + usable_h * 0.37
+    let bass_g2 = score_ruler_h + usable_h * 0.84
+    (treble_e4, bass_g2, spacing)
+  }
+}
+
+fn note_staff_y(
+  pitch : Int,
+  prefer_flats : Bool,
+  split_pitch : Int,
+  staff_mode : Int,
+  treble_e4 : Double,
+  bass_g2 : Double,
+  spacing : Double,
+) -> (Bool, Double, Int, Int) {
+  // Returns `(is_treble, y_center, diatonic_from_C4, accidental)`
+  let (d, acc) = midi_to_diatonic(pitch, prefer_flats)
+  let use_treble = if staff_mode == 1 {
+    true
+  } else if staff_mode == 2 {
+    false
+  } else {
+    pitch >= split_pitch
+  }
+  let half_sp = spacing * 0.5
+  let y = if use_treble {
+    // E4 is diatonic step +2 -> lies on `treble_e4`
+    treble_e4 - (d - 2).to_double() * half_sp
+  } else {
+    // G2 is diatonic step -10 (C4=0, C3=-7, B2=-8, A2=-9, G2=-10) -> lies on `bass_g2`
+    bass_g2 - (d - (-10)).to_double() * half_sp
+  }
+  (use_treble, y, d, acc)
+}
+
+/// Hit-test a click on the Grand Staff Score canvas.
+/// Returns `(kind, arg1, arg2)`:
+/// - `(0, tick, 0)`        : ruler / empty canvas seek
+/// - `(1, note_id, pitch)` : clicked notehead
+/// - `(-1, 0, 0)`          : outside
+pub fn score_hit_test(
+  px : Double,
+  py : Double,
+  w : Double,
+  h : Double,
+  p : ScoreRenderParams,
+) -> (Int, Int, Int) {
+  if w < score_left_margin + 32.0 || h < 80.0 {
+    return (-1, 0, 0)
+  }
+  let proj = p.project
+  let ppq = if proj.ppq > 0 { proj.ppq.to_double() } else { 480.0 }
+  let vis_beats = score_visible_beats(proj, p.zoom_x)
+  let start_beat = if p.scroll_beats < 0.0 { 0.0 } else { p.scroll_beats }
+  let content_w = w - score_left_margin - 12.0
+  let (treble_e4, bass_g2, spacing) = score_staff_geometry(h, p.staff_mode)
+  let pref_flats = score_prefer_flats(p.key_sig_idx)
+
+  if py > score_ruler_h && px >= score_left_margin {
+    let mut best_id = -1
+    let mut best_pitch = 60
+    let mut best_dist = 13.0
+    let mut i = 0
+    while i < proj.notes.length() {
+      let n = proj.notes[i]
+      let nb = n.start_tick.to_double() / ppq
+      if nb >= start_beat - 0.5 && nb <= start_beat + vis_beats + 0.5 {
+        let nx = score_left_margin + (nb - start_beat) / vis_beats * content_w
+        let (_, ny, _, _) = note_staff_y(n.pitch, pref_flats, proj.split_pitch, p.staff_mode, treble_e4, bass_g2, spacing)
+        let dx = px - nx
+        let dy = py - ny
+        let d = (dx * dx + dy * dy).sqrt()
+        if d < best_dist {
+          best_dist = d
+          best_id = n.id
+          best_pitch = n.pitch
+        }
+      }
+      i += 1
+    }
+    if best_id >= 0 {
+      return (1, best_id, best_pitch)
+    }
+  }
+
+  if px >= score_left_margin {
+    let beat = start_beat + mujica_midi::clamp_f((px - score_left_margin) / content_w, 0.0, 1.0) * vis_beats
+    let tick = (beat * ppq).round().to_int()
+    return (0, if tick < 0 { 0 } else { tick }, 0)
+  }
+  (-1, 0, 0)
+}
+
+fn sc_r(x : Double, y : Double, w : Double, h : Double, col : Int64, rad : Double = 0.0) -> paint::Rect {
+  if rad > 0.0 {
+    paint::rect(x, y, w, h, color=col, corners=(rad, rad, rad, rad))
+  } else {
+    paint::rect(x, y, w, h, color=col)
+  }
+}
+
+fn sc_l(x0 : Double, y0 : Double, x1 : Double, y1 : Double, col : Int64, w : Double = 1.0) -> paint::Line {
+  paint::line([(x0, y0), (x1, y1)], width=w, color=col)
+}
+
+pub fn build_score_rects(w : Double, h : Double, p : ScoreRenderParams) -> Array[paint::Rect] {
+  let out : Array[paint::Rect] = []
+  if w < 120.0 || h < 80.0 {
+    return out
+  }
+  let proj = p.project
+  let ppq = if proj.ppq > 0 { proj.ppq.to_double() } else { 480.0 }
+  let vis_beats = score_visible_beats(proj, p.zoom_x)
+  let start_beat = if p.scroll_beats < 0.0 { 0.0 } else { p.scroll_beats }
+  let content_w = w - score_left_margin - 12.0
+  let (treble_e4, bass_g2, spacing) = score_staff_geometry(h, p.staff_mode)
+  let pref_flats = score_prefer_flats(p.key_sig_idx)
+
+  // High-contrast studio slate engraving sheet background
+  out.push(sc_r(0.0, 0.0, w, h, 0x16191EFFL))
+  // Top measure ruler bar
+  out.push(sc_r(0.0, 0.0, w, score_ruler_h, 0x1F2329FFL))
+  // Subtle elevated engraving paper zone (Slate Dark studio score paper)
+  out.push(sc_r(8.0, score_ruler_h + 6.0, w - 16.0, h - score_ruler_h - 12.0, 0x1B1F27FFL, rad=3.0))
+
+  // Left clef system bar
+  if p.staff_mode == 0 {
+    out.push(sc_r(16.0, treble_e4 - spacing * 4.0, 3.0, bass_g2 - (treble_e4 - spacing * 4.0), 0x8F98A8FFL, rad=1.0))
+  }
+
+  // Measure shading alternation
+  let beats_per_bar = if proj.time_sig_num > 0 { proj.time_sig_num } else { 4 }
+  let first_bar = (start_beat / beats_per_bar.to_double()).floor().to_int()
+  let mut bar = first_bar
+  while (bar * beats_per_bar).to_double() < start_beat + vis_beats {
+    let b0 = (bar * beats_per_bar).to_double()
+    let b1 = ((bar + 1) * beats_per_bar).to_double()
+    let x0 = score_left_margin + mujica_midi::clamp_f((b0 - start_beat) / vis_beats, 0.0, 1.0) * content_w
+    let x1 = score_left_margin + mujica_midi::clamp_f((b1 - start_beat) / vis_beats, 0.0, 1.0) * content_w
+    if bar % 2 == 1 && x1 > x0 {
+      out.push(sc_r(x0, score_ruler_h + 7.0, x1 - x0, h - score_ruler_h - 14.0, 0xFFFFFF05L))
+    }
+    // Ruler bar marker tick pill
+    if b0 >= start_beat - 0.01 {
+      out.push(sc_r(x0 + 3.0, 7.0, 18.0, 8.0, 0x2B313BFFL, rad=1.5))
+    }
+    bar += 1
+  }
+
+  // Render oval noteheads
+  let nh_w = spacing * 1.18
+  let nh_h = spacing * 0.86
+  let mut i = 0
+  while i < proj.notes.length() {
+    let n = proj.notes[i]
+    let nb = n.start_tick.to_double() / ppq
+    if nb >= start_beat - 0.25 && nb <= start_beat + vis_beats + 0.25 {
+      let nx = score_left_margin + (nb - start_beat) / vis_beats * content_w
+      let (is_treble, ny, _, _) = note_staff_y(n.pitch, pref_flats, proj.split_pitch, p.staff_mode, treble_e4, bass_g2, spacing)
+      if ny > score_ruler_h + 4.0 && ny < h - 6.0 {
+        let is_sel = n.id == p.selected_note_id && p.selected_note_id >= 0
+        let dur_beats = n.duration_ticks.to_double() / ppq
+        let is_hollow = dur_beats >= 1.75
+        let col = if is_sel {
+          0x3B8EEAFFL
+        } else if is_treble {
+          0xE4E9F2FFL
+        } else {
+          0xA7C7E7FFL
+        }
+        if is_sel {
+          out.push(sc_r(nx - nh_w * 0.85, ny - nh_h * 0.9, nh_w * 1.7, nh_h * 1.8, 0x3B8EEA33L, rad=nh_h * 0.8))
+        }
+        out.push(sc_r(nx - nh_w * 0.5, ny - nh_h * 0.5, nh_w, nh_h, col, rad=nh_h * 0.5))
+        if is_hollow {
+          out.push(sc_r(nx - nh_w * 0.26, ny - nh_h * 0.24, nh_w * 0.52, nh_h * 0.48, 0x1B1F27FFL, rad=nh_h * 0.24))
+        }
+      }
+    }
+    i += 1
+  }
+
+  // Playhead cap on ruler
+  let play_tick = mujica_midi::project_secs_to_tick(proj, p.pos_secs)
+  let play_beat = play_tick.to_double() / ppq
+  if play_beat >= start_beat && play_beat <= start_beat + vis_beats {
+    let px = score_left_margin + (play_beat - start_beat) / vis_beats * content_w
+    out.push(sc_r(px - 4.0, 4.0, 8.0, 12.0, 0x5CC8F8FFL, rad=1.5))
+  }
+
+  out
+}
+
+pub fn build_score_lines(w : Double, h : Double, p : ScoreRenderParams) -> Array[paint::Line] {
+  let out : Array[paint::Line] = []
+  if w < 120.0 || h < 80.0 {
+    return out
+  }
+  let proj = p.project
+  let ppq = if proj.ppq > 0 { proj.ppq.to_double() } else { 480.0 }
+  let vis_beats = score_visible_beats(proj, p.zoom_x)
+  let start_beat = if p.scroll_beats < 0.0 { 0.0 } else { p.scroll_beats }
+  let content_w = w - score_left_margin - 12.0
+  let (treble_e4, bass_g2, spacing) = score_staff_geometry(h, p.staff_mode)
+  let pref_flats = score_prefer_flats(p.key_sig_idx)
+
+  let staff_x0 = 19.0
+  let staff_x1 = w - 12.0
+  let staff_col = 0x566070FFL
+
+  // Ruler separator
+  out.push(sc_l(0.0, score_ruler_h, w, score_ruler_h, 0x323842FFL))
+
+  // 5 Treble staff lines (E4, G4, B4, D5, F5)
+  if p.staff_mode != 2 {
+    let mut k = 0
+    while k < 5 {
+      let y = treble_e4 - k.to_double() * spacing
+      out.push(sc_l(staff_x0, y, staff_x1, y, staff_col))
+      k += 1
+    }
+    // Stylized vector Treble Clef (G-clef) at x = 33
+    let cx = 33.0
+    let g4_y = treble_e4 - spacing
+    out.push(sc_l(cx, treble_e4 + spacing * 1.2, cx, treble_e4 - spacing * 4.8, 0xC6D0DFFFL, w=1.6))
+    out.push(sc_l(cx, treble_e4 - spacing * 4.8, cx + 5.5, treble_e4 - spacing * 3.6, 0xC6D0DFFFL, w=1.5))
+    out.push(sc_l(cx + 5.5, treble_e4 - spacing * 3.6, cx - 5.5, g4_y + spacing * 0.3, 0xC6D0DFFFL, w=1.5))
+    out.push(sc_l(cx - 5.5, g4_y + spacing * 0.3, cx + 6.0, g4_y - spacing * 0.1, 0xC6D0DFFFL, w=1.5))
+    out.push(sc_l(cx + 6.0, g4_y - spacing * 0.1, cx, g4_y + spacing * 0.9, 0xC6D0DFFFL, w=1.5))
+  }
+
+  // 5 Bass staff lines (G2, B2, D3, F3, A3)
+  if p.staff_mode != 1 {
+    let mut k = 0
+    while k < 5 {
+      let y = bass_g2 - k.to_double() * spacing
+      out.push(sc_l(staff_x0, y, staff_x1, y, staff_col))
+      k += 1
+    }
+    // Stylized vector Bass Clef (F-clef) at x = 33
+    let cx = 30.0
+    let f3_y = bass_g2 - spacing * 3.0
+    out.push(sc_l(cx - 3.0, f3_y - spacing * 0.3, cx + 4.5, f3_y - spacing * 0.7, 0xC6D0DFFFL, w=1.7))
+    out.push(sc_l(cx + 4.5, f3_y - spacing * 0.7, cx + 5.5, f3_y + spacing * 0.8, 0xC6D0DFFFL, w=1.7))
+    out.push(sc_l(cx + 5.5, f3_y + spacing * 0.8, cx - 3.5, bass_g2 - spacing * 0.4, 0xC6D0DFFFL, w=1.6))
+    // Two F-clef dots
+    out.push(sc_l(cx + 9.0, f3_y - spacing * 0.5, cx + 11.0, f3_y - spacing * 0.5, 0xC6D0DFFFL, w=2.2))
+    out.push(sc_l(cx + 9.0, f3_y + spacing * 0.5, cx + 11.0, f3_y + spacing * 0.5, 0xC6D0DFFFL, w=2.2))
+  }
+
+  // Measure barlines
+  let beats_per_bar = if proj.time_sig_num > 0 { proj.time_sig_num } else { 4 }
+  let bar_top = if p.staff_mode == 2 { bass_g2 - spacing * 4.0 } else { treble_e4 - spacing * 4.0 }
+  let bar_bot = if p.staff_mode == 1 { treble_e4 } else { bass_g2 }
+  let first_bar = (start_beat / beats_per_bar.to_double()).ceil().to_int()
+  let mut bar = first_bar
+  while (bar * beats_per_bar).to_double() <= start_beat + vis_beats + 0.01 {
+    let bx = score_left_margin + ((bar * beats_per_bar).to_double() - start_beat) / vis_beats * content_w
+    if bx >= score_left_margin - 1.0 && bx <= staff_x1 + 1.0 {
+      out.push(sc_l(bx, bar_top, bx, bar_bot, 0x6B768AFFL, w=1.1))
+    }
+    bar += 1
+  }
+
+  // Stems, flags, ledger lines & accidentals
+  let nh_w = spacing * 1.18
+  let half_sp = spacing * 0.5
+  let mut i = 0
+  while i < proj.notes.length() {
+    let n = proj.notes[i]
+    let nb = n.start_tick.to_double() / ppq
+    if nb >= start_beat - 0.25 && nb <= start_beat + vis_beats + 0.25 {
+      let nx = score_left_margin + (nb - start_beat) / vis_beats * content_w
+      let (is_treble, ny, d, acc) = note_staff_y(n.pitch, pref_flats, proj.split_pitch, p.staff_mode, treble_e4, bass_g2, spacing)
+      if ny > score_ruler_h + 4.0 && ny < h - 6.0 {
+        let is_sel = n.id == p.selected_note_id && p.selected_note_id >= 0
+        let col = if is_sel {
+          0x3B8EEAFFL
+        } else if is_treble {
+          0xD8E0ECFFL
+        } else {
+          0x9BBCE0FFL
+        }
+
+        // Ledger lines
+        if is_treble {
+          let mut ld = 0
+          while ld >= d {
+            let ly = treble_e4 - (ld - 2).to_double() * half_sp
+            out.push(sc_l(nx - nh_w * 0.85, ly, nx + nh_w * 0.85, ly, 0x7A8599FFL))
+            ld -= 2
+          }
+          let mut hd = 12
+          while hd <= d {
+            let ly = treble_e4 - (hd - 2).to_double() * half_sp
+            out.push(sc_l(nx - nh_w * 0.85, ly, nx + nh_w * 0.85, ly, 0x7A8599FFL))
+            hd += 2
+          }
+        } else {
+          let mut hd = 0
+          while hd <= d {
+            let ly = bass_g2 - (hd - (-10)).to_double() * half_sp
+            out.push(sc_l(nx - nh_w * 0.85, ly, nx + nh_w * 0.85, ly, 0x7A8599FFL))
+            hd += 2
+          }
+          let mut ld = -12
+          while ld >= d {
+            let ly = bass_g2 - (ld - (-10)).to_double() * half_sp
+            out.push(sc_l(nx - nh_w * 0.85, ly, nx + nh_w * 0.85, ly, 0x7A8599FFL))
+            ld -= 2
+          }
+        }
+
+        // Sharp (#) or Flat (b) accidental glyph to the left of the notehead
+        if acc == 1 {
+          let ax = nx - nh_w * 0.95
+          out.push(sc_l(ax - 1.5, ny - 4.5, ax - 1.5, ny + 4.5, col))
+          out.push(sc_l(ax + 1.5, ny - 4.5, ax + 1.5, ny + 4.5, col))
+          out.push(sc_l(ax - 3.5, ny - 1.5, ax + 3.5, ny - 2.3, col, w=1.1))
+          out.push(sc_l(ax - 3.5, ny + 2.3, ax + 3.5, ny + 1.5, col, w=1.1))
+        } else if acc == -1 {
+          let ax = nx - nh_w * 0.92
+          out.push(sc_l(ax - 1.5, ny - 6.0, ax - 1.5, ny + 3.2, col, w=1.1))
+          out.push(sc_l(ax - 1.5, ny - 0.5, ax + 2.5, ny + 0.5, col, w=1.1))
+          out.push(sc_l(ax + 2.5, ny + 0.5, ax - 1.5, ny + 3.2, col, w=1.1))
+        }
+
+        // Stem & eighth/sixteenth flag (whole notes >= 3.5 beats have no stem)
+        let dur_beats = n.duration_ticks.to_double() / ppq
+        if dur_beats < 3.5 {
+          let stem_up = if is_treble { d < 6 } else { d < -6 }
+          let stem_len = spacing * 3.1
+          if stem_up {
+            let sx = nx + nh_w * 0.45
+            out.push(sc_l(sx, ny, sx, ny - stem_len, col, w=1.2))
+            if dur_beats < 0.75 {
+              out.push(sc_l(sx, ny - stem_len, sx + 5.5, ny - stem_len + 6.0, col, w=1.4))
+              if dur_beats < 0.38 {
+                out.push(sc_l(sx, ny - stem_len + 4.0, sx + 5.5, ny - stem_len + 10.0, col, w=1.4))
+              }
+            }
+          } else {
+            let sx = nx - nh_w * 0.45
+            out.push(sc_l(sx, ny, sx, ny + stem_len, col, w=1.2))
+            if dur_beats < 0.75 {
+              out.push(sc_l(sx, ny + stem_len, sx + 5.5, ny + stem_len - 6.0, col, w=1.4))
+              if dur_beats < 0.38 {
+                out.push(sc_l(sx, ny + stem_len - 4.0, sx + 5.5, ny + stem_len - 10.0, col, w=1.4))
+              }
+            }
+          }
+        }
+      }
+    }
+    i += 1
+  }
+
+  // Live cyan playhead line
+  let play_tick = mujica_midi::project_secs_to_tick(proj, p.pos_secs)
+  let play_beat = play_tick.to_double() / ppq
+  if play_beat >= start_beat && play_beat <= start_beat + vis_beats {
+    let px = score_left_margin + (play_beat - start_beat) / vis_beats * content_w
+    out.push(sc_l(px, score_ruler_h, px, h, 0x5CC8F8FFL, w=1.5))
+  }
+
+  out
+}
+
+/// Export a `mujica_midi::Project` to standard MusicXML 4.0 (`<score-partwise>`)
+/// ready for Verovio engraving, MuseScore, Finale, or Dorico.
+pub fn encode_musicxml(proj : mujica_midi::Project) -> String {
+  let sb = StringBuilder::new()
+  let ppq = if proj.ppq > 0 { proj.ppq } else { 480 }
+  let beats_per_bar = if proj.time_sig_num > 0 { proj.time_sig_num } else { 4 }
+  let beat_type = if proj.time_sig_den > 0 { proj.time_sig_den } else { 4 }
+  let bar_ticks = ppq * beats_per_bar
+
+  sb.write_string("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+  sb.write_string("<!DOCTYPE score-partwise PUBLIC \"-//Recordare//DTD MusicXML 4.0 Partwise//EN\" \"http://www.musicxml.org/dtds/partwise.dtd\">\n")
+  sb.write_string("<score-partwise version=\"4.0\">\n")
+  sb.write_string("  <work><work-title>\{proj.title}</work-title></work>\n")
+  sb.write_string("  <part-list><score-part id=\"P1\"><part-name>Piano</part-name></score-part></part-list>\n")
+  sb.write_string("  <part id=\"P1\">\n")
+
+  let total_ticks = mujica_midi::project_duration_ticks(proj)
+  let mut num_bars = (total_ticks + bar_ticks - 1) / bar_ticks
+  if num_bars < 1 { num_bars = 1 }
+
+  let step_names = ["C", "C", "D", "D", "E", "F", "F", "G", "G", "A", "A", "B"]
+  let step_alters = [0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0]
+
+  let mut m = 0
+  while m < num_bars {
+    let m_start = m * bar_ticks
+    let m_end = m_start + bar_ticks
+    sb.write_string("    <measure number=\"\{m + 1}\">\n")
+    if m == 0 {
+      sb.write_string("      <attributes>\n")
+      sb.write_string("        <divisions>\{ppq}</divisions>\n")
+      sb.write_string("        <key><fifths>0</fifths></key>\n")
+      sb.write_string("        <time><beats>\{beats_per_bar}</beats><beat-type>\{beat_type}</beat-type></time>\n")
+      sb.write_string("        <staves>2</staves>\n")
+      sb.write_string("        <clef number=\"1\"><sign>G</sign><line>2</line></clef>\n")
+      sb.write_string("        <clef number=\"2\"><sign>F</sign><line>4</line></clef>\n")
+      sb.write_string("      </attributes>\n")
+    }
+    let mut prev_tick = -1
+    let mut i = 0
+    while i < proj.notes.length() {
+      let n = proj.notes[i]
+      if n.start_tick >= m_start && n.start_tick < m_end {
+        let pc = n.pitch % 12
+        let oct = n.pitch / 12 - 1
+        let st = step_names[pc]
+        let alt = step_alters[pc]
+        let staff = if n.pitch >= proj.split_pitch { 1 } else { 2 }
+        let dur = if n.duration_ticks > 0 { n.duration_ticks } else { ppq / 2 }
+        sb.write_string("      <note>")
+        if n.start_tick == prev_tick {
+          sb.write_string("<chord/>")
+        }
+        sb.write_string("<pitch><step>\{st}</step>")
+        if alt != 0 {
+          sb.write_string("<alter>\{alt}</alter>")
+        }
+        sb.write_string("<octave>\{oct}</octave></pitch><duration>\{dur}</duration><staff>\{staff}</staff></note>\n")
+        prev_tick = n.start_tick
+      }
+      i += 1
+    }
+    sb.write_string("    </measure>\n")
+    m += 1
+  }
+
+  sb.write_string("  </part>\n</score-partwise>\n")
+  sb.to_string()
+}
