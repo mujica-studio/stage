@@ -123,10 +123,10 @@ pub fn qwerty_octave_delta(code : Int) -> Int {
   if ch == 122 { -1 } else if ch == 120 { 1 } else { 0 }
 }
 
-/// Non-Shift sustain pedal shortcut ('v', 'b', or Tab = 9) — never collides with Shift+drag selection.
+/// Non-Shift sustain pedal shortcut ('v', 'b', or Tab = 9/18) — never collides with Shift+drag selection.
 pub fn is_sustain_key(code : Int) -> Bool {
   let ch = normalize_key_char(code)
-  ch == 118 || ch == 98 || code == 9 || code == 1009
+  ch == 118 || ch == 98 || code == 9 || code == 18 || code == 1009
 }
 
 pub fn is_record_key(code : Int) -> Bool {
@@ -134,12 +134,21 @@ pub fn is_record_key(code : Int) -> Bool {
 }
 
 pub fn is_escape_key(code : Int) -> Bool {
-  code == 27 || code == 1027
+  code == 17 || code == 27 || code == 1027
 }
 
 pub fn is_delete_key(code : Int) -> Bool {
-  code == 8 || code == 127 || code == 1008 || code == 1127
+  code == 1 || code == 2 || code == 8 || code == 127 || code == 1008 || code == 1127
 }
+
+pub fn is_arrow_left(code : Int) -> Bool { code == 3 }
+pub fn is_arrow_right(code : Int) -> Bool { code == 4 }
+pub fn is_arrow_up(code : Int) -> Bool { code == 5 }
+pub fn is_arrow_down(code : Int) -> Bool { code == 6 }
+
+/// Invar host modifier bitmask: shift=1, ctrl=2, alt=4, meta/cmd=8.
+pub fn has_shift_mod(mods : Int) -> Bool { (mods & 1) != 0 }
+pub fn has_primary_mod(mods : Int) -> Bool { (mods & 2) != 0 || (mods & 8) != 0 }
 
 /// Compute the inner WYSIWYG stage viewport `(vx, vy, vw, vh)` inside canvas `(w, h)`.
 /// When `enforce_aspect` is false, fills the entire canvas `(0, 0, w, h)`.

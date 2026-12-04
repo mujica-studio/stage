@@ -107,7 +107,7 @@ test "stage renders across themes, color modes, aspects, live trails, and sustai
   }
 }
 
-test "piano roll emits velocity & CC 64 lanes and hit-tests ruler, notes, velocity, and sustain" {
+test "piano roll emits velocity & CC 64 lanes and hit-tests ruler, notes, velocity, sustain, gutter, and marquee" {
   let proj = mujica_midi::demo_by_index(0)
   let rp = RollRenderParams::{
     project: proj,
@@ -120,17 +120,38 @@ test "piano roll emits velocity & CC 64 lanes and hit-tests ruler, notes, veloci
     scroll_beats: 0.0,
     grid_div: 4,
     filter_track_id: -1,
+    pitch_offset: 0,
+    hover_pitch: 60,
+    marquee_active: true,
+    marquee_x0: 80.0,
+    marquee_y0: 40.0,
+    marquee_x1: 600.0,
+    marquee_y1: 500.0,
+    tool_mode: 0,
   }
   let r_rects = build_roll_rects(1280.0, 720.0, rp)
   let r_lines = build_roll_lines(1280.0, 720.0, rp)
-  debug_assert(r_rects.length() > 80, "roll emits grid, tempo markers, notes, velocity stems, and CC 64 spans")
-  debug_assert(r_lines.length() > 20, "roll emits pitch, beat, and lane dividers")
+  debug_assert(r_rects.length() > 80, "roll emits grid, tempo markers, notes, velocity stems, CC 64 spans, and marquee")
+  debug_assert(r_lines.length() > 20, "roll emits pitch, beat, sub-beat, marquee border, and lane dividers")
 
   let (k_ruler, tick_r, _) = roll_hit_test_ex(200.0, 10.0, 1280.0, 720.0, rp)
   debug_assert(k_ruler == 0 && tick_r > 0, "ruler click returns seek hit")
 
+  let (k_gut, pitch_g, _) = roll_hit_test_ex(24.0, 200.0, 1280.0, 720.0, rp)
+  debug_assert(k_gut == 6 && pitch_g >= 42 && pitch_g <= 81, "vertical piano gutter returns audition pitch")
+
   let (k_sus, tick_s, val_s) = roll_hit_test_ex(240.0, 708.0, 1280.0, 720.0, rp)
   debug_assert(k_sus == 5 && tick_s >= 0 && (val_s == 0 || val_s == 127), "sustain lane click toggles CC 64")
+
+  let box_ids = roll_notes_in_marquee(60.0, 24.0, 1200.0, 620.0, 1280.0, 720.0, rp)
+  debug_assert(box_ids.length() >= 4, "marquee box selects multiple notes in view")
+
+  let (pmin_up, pmax_up) = roll_pitch_window(12)
+  debug_assert(pmin_up == 54 && pmax_up == 93, "pitch_offset +12 shifts window up an octave")
+
+  debug_assert(is_delete_key(1) && is_delete_key(2) && is_escape_key(17), "Invar Backspace/Delete/Escape recognized")
+  debug_assert(is_arrow_left(3) && is_arrow_right(4) && is_arrow_up(5) && is_arrow_down(6), "arrow keys recognized")
+  debug_assert(has_shift_mod(1) && has_primary_mod(2) && has_primary_mod(8), "modifier bitmasks recognized")
 }
 
 test "tracks timeline emits tempo strip, track lanes, region clips, and hit-tests cleanly" {
