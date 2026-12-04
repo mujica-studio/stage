@@ -1,0 +1,71 @@
+// Unit tests for mujica_stage: 88-key layout, GPU Perform Stage emitters, and Piano Roll geometry.
+
+import "mujica_midi"
+
+test "88-key piano layout geometry and black-over-white hit-testing" {
+  let w = 1040.0
+  let h = 120.0
+  let (ax, aw, ah, a_blk) = key_rect(21, w, h)
+  debug_assert(!a_blk && ax == 0.0 && aw == 20.0 && ah == 120.0, "A0 at left edge")
+
+  let (c4x, c4w, _, c4_blk) = key_rect(60, w, h)
+  debug_assert(!c4_blk && c4w == 20.0, "C4 is white key")
+
+  match hit_test_keyboard(c4x + 10.0, h * 0.85, w, h) {
+    Some(p) => debug_assert(p == 60, "lower C4 hit returns MIDI 60")
+    None => debug_assert(false, "lower C4 hit must succeed")
+  }
+
+  let (csx, csw, csh, cs_blk) = key_rect(61, w, h)
+  debug_assert(cs_blk, "C#4 is black key")
+  match hit_test_keyboard(csx + csw * 0.5, csh * 0.5, w, h) {
+    Some(p) => debug_assert(p == 61, "upper C#4 hit returns MIDI 61")
+    None => debug_assert(false, "C#4 hit must succeed")
+  }
+
+  debug_assert(qwerty_to_semitone(1097) == Some(0), "web 'a' -> C")
+  debug_assert(qwerty_to_semitone(75) == Some(12), "native 'K' -> C+1")
+  debug_assert(is_space_key(1032) && is_space_key(32), "space key recognized")
+}
+
+test "stage and roll render emitters produce valid GPU primitives across themes" {
+  let proj = mujica_midi::demo_by_index(0)
+  let themes = [
+    mujica_midi::StageTheme::Obsidian,
+    mujica_midi::StageTheme::Concert,
+    mujica_midi::StageTheme::Ember,
+    mujica_midi::StageTheme::Aurora,
+  ]
+  let mut i = 0
+  while i < themes.length() {
+    let sp = StageRenderParams::{
+      project: proj,
+      pos_secs: 2.35,
+      theme: themes[i],
+      bloom: 1.15,
+      particles_on: true,
+      live_pitch: 60,
+      live_age: 0.1,
+      lookahead_secs: 3.0,
+    }
+    let rects = build_stage_rects(1280.0, 720.0, sp)
+    let lines = build_stage_lines(1280.0, 720.0, sp)
+    debug_assert(rects.length() > 120, "stage emits backdrop, aurora, ribbons, and 88 keys")
+    debug_assert(lines.length() > 5, "stage emits octave guides")
+    i += 1
+  }
+
+  let rp = RollRenderParams::{
+    project: proj,
+    pos_secs: 2.35,
+    theme: mujica_midi::StageTheme::Concert,
+    selected_note_id: -1,
+  }
+  let r_rects = build_roll_rects(1280.0, 720.0, rp)
+  let r_lines = build_roll_lines(1280.0, 720.0, rp)
+  debug_assert(r_rects.length() > 50, "roll emits piano grid, sustain lane, and notes")
+  debug_assert(r_lines.length() > 20, "roll emits pitch and beat grid lines")
+
+  let (kind, tick, _) = roll_hit_test(120.0, 8.0, 1280.0, 720.0, proj)
+  debug_assert(kind == 0 && tick > 0, "clicking top ruler returns seek hit")
+}
