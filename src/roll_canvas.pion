@@ -32,6 +32,7 @@ pub struct RollRenderParams {
   pub marquee_x1 : Double
   pub marquee_y1 : Double
   pub tool_mode : Int // 0=Pointer, 1=Pencil, 2=Scissors
+  pub active_cc : Int // 64=Sustain, 7=Volume, 10=Pan, 11=Expression
 }
 
 pub fn roll_pitch_window(pitch_offset : Int) -> (Int, Int) {
@@ -66,6 +67,7 @@ pub fn default_roll_params(
     marquee_x1: 0.0,
     marquee_y1: 0.0,
     tool_mode: 0,
+    active_cc: mujica_midi::cc_sustain,
   }
 }
 
@@ -242,16 +244,23 @@ pub fn roll_hit_test_ex(
     return (-1, 0, 0)
   }
 
-  // 5. Sustain CC 64 lane
+  // 5. Sustain / Continuous Automation CC lane
   if py >= sus_top && py <= h {
     let beat = scroll_b + ((px - roll_gutter_w) / grid_w) * vis_beats
     let div = if p.grid_div <= 0 { 2 } else { p.grid_div }
     let step = ppq / div
     let tick = ((beat * div.to_double()).round().to_int()) * (if step > 0 { step } else { 120 })
     let safe_tick = if tick < 0 { 0 } else { tick }
-    let cur = mujica_midi::sustain_value_at(proj, safe_tick)
-    let next_val = if cur >= 64 { 0 } else { 127 }
-    return (5, safe_tick, next_val)
+    if p.active_cc == mujica_midi::cc_sustain {
+      let cur = mujica_midi::sustain_value_at(proj, safe_tick)
+      let next_val = if cur >= 64 { 0 } else { 127 }
+      return (5, safe_tick, next_val)
+    } else {
+      let usable = if roll_sustain_h > 6.0 { roll_sustain_h - 4.0 } else { roll_sustain_h }
+      let frac = mujica_midi::clamp_f(1.0 - (py - (sus_top + 2.0)) / usable, 0.0, 1.0)
+      let cc_val = mujica_midi::clamp_int((frac * 127.0).round().to_int(), 0, 127)
+      return (5, safe_tick, cc_val)
+    }
   }
 
   // 1 & 3. Existing notes (check resize handle on right edge first)
@@ -386,22 +395,24 @@ pub fn build_roll_rects(w : Double, h : Double, p : RollRenderParams) -> Array[p
     ti += 1
   }
 
-  // CC 64 Sustain pedal spans in bottom lane
-  let spans = mujica_midi::sustain_spans(proj)
-  let mut si = 0
-  while si < spans.length() {
-    let (st, et, peak) = spans[si]
-    let x0 = roll_gutter_w + ((st.to_double() / ppq.to_double() - scroll_b) / vis_beats) * grid_w
-    let x1 = roll_gutter_w + ((et.to_double() / ppq.to_double() - scroll_b) / vis_beats) * grid_w
-    let cx0 = mujica_midi::clamp_f(x0, roll_gutter_w, w)
-    let cx1 = mujica_midi::clamp_f(x1, roll_gutter_w, w)
-    if cx1 > cx0 + 1.0 {
-      let ph = (roll_sustain_h - 5.0) * mujica_midi::clamp_f(peak.to_double() / 127.0, 0.35, 1.0)
-      let py = sus_top + roll_sustain_h - 2.0 - ph
-      rects.push(paint::rect(cx0, py, cx1 - cx0, ph, color=0x6CB8D644L, corners=(1.0, 1.0, 1.0, 1.0)))
-      rects.push(paint::rect(cx0, py, cx1 - cx0, 1.5, color=0x6CB8D6EEL))
+  // CC 64 Sustain pedal spans OR continuous CC7/10/11 lane
+  if p.active_cc == mujica_midi::cc_sustain {
+    let spans = mujica_midi::sustain_spans(proj)
+    let mut si = 0
+    while si < spans.length() {
+      let (st, et, peak) = spans[si]
+      let x0 = roll_gutter_w + ((st.to_double() / ppq.to_double() - scroll_b) / vis_beats) * grid_w
+      let x1 = roll_gutter_w + ((et.to_double() / ppq.to_double() - scroll_b) / vis_beats) * grid_w
+      let cx0 = mujica_midi::clamp_f(x0, roll_gutter_w, w)
+      let cx1 = mujica_midi::clamp_f(x1, roll_gutter_w, w)
+      if cx1 > cx0 + 1.0 {
+        let ph = (roll_sustain_h - 5.0) * mujica_midi::clamp_f(peak.to_double() / 127.0, 0.35, 1.0)
+        let py = sus_top + roll_sustain_h - 2.0 - ph
+        rects.push(paint::rect(cx0, py, cx1 - cx0, ph, color=0x6CB8D644L, corners=(1.0, 1.0, 1.0, 1.0)))
+        rects.push(paint::rect(cx0, py, cx1 - cx0, 1.5, color=0x6CB8D6EEL))
+      }
+      si += 1
     }
-    si += 1
   }
 
   // Project notes + Logic Velocity Lollipop Stems
@@ -472,16 +483,28 @@ pub fn build_roll_rects(w : Double, h : Double, p : RollRenderParams) -> Array[p
     ni += 1
   }
 
-  // CC64 sustain control point dots along sustain lane
+  // Control point dots along bottom CC lane (CC64 sustain or CC7/10/11 automation)
+  let cc_dot_col = if p.active_cc == mujica_midi::cc_sustain { 0x8CD8F5FFL } else { automation_cc_color(p.active_cc) }
+  let cc_track = if p.filter_track_id >= 0 { p.filter_track_id } else if proj.tracks.length() > 0 { proj.tracks[0].id } else { 0 }
   let mut ci = 0
   while ci < proj.controls.length() {
     let c = proj.controls[ci]
-    if c.controller == 64 && (p.filter_track_id < 0 || c.track == p.filter_track_id) {
+    let match_tr = if p.active_cc == mujica_midi::cc_sustain {
+      p.filter_track_id < 0 || c.track == p.filter_track_id
+    } else {
+      c.track == cc_track
+    }
+    if c.controller == p.active_cc && match_tr {
       let cb = c.tick.to_double() / ppq.to_double()
       let cx = roll_gutter_w + ((cb - scroll_b) / vis_beats) * grid_w
       if cx >= roll_gutter_w && cx <= w {
-        let cy = if c.value >= 64 { sus_top + 4.0 } else { sus_top + roll_sustain_h - 6.0 }
-        rects.push(paint::rect(cx - 2.0, cy - 2.0, 4.0, 4.0, color=0x8CD8F5FFL, corners=(2.0, 2.0, 2.0, 2.0)))
+        let cy = if p.active_cc == mujica_midi::cc_sustain {
+          if c.value >= 64 { sus_top + 4.0 } else { sus_top + roll_sustain_h - 6.0 }
+        } else {
+          let norm = mujica_midi::clamp_f(c.value.to_double() / 127.0, 0.0, 1.0)
+          sus_top + 3.0 + (1.0 - norm) * (roll_sustain_h - 6.0)
+        }
+        rects.push(paint::rect(cx - 2.2, cy - 2.2, 4.4, 4.4, color=cc_dot_col, corners=(2.2, 2.2, 2.2, 2.2)))
       }
     }
     ci += 1
@@ -582,6 +605,36 @@ pub fn build_roll_lines(w : Double, h : Double, p : RollRenderParams) -> Array[p
     let ry1 = mujica_midi::clamp_f(if p.marquee_y0 > p.marquee_y1 { p.marquee_y0 } else { p.marquee_y1 }, roll_ruler_h, vel_top)
     if rx1 - rx0 > 1.0 && ry1 - ry0 > 1.0 {
       lines.push(paint::line([(rx0, ry0), (rx1, ry0), (rx1, ry1), (rx0, ry1), (rx0, ry0)], width=1.2, color=0x6CB8D6EEL))
+    }
+  }
+
+  // Continuous CC7/10/11 polyline in bottom CC lane when not on CC64 sustain
+  if p.active_cc != mujica_midi::cc_sustain {
+    let ppq = if proj.ppq > 0 { proj.ppq } else { 480 }
+    let cc_track = if p.filter_track_id >= 0 { p.filter_track_id } else if proj.tracks.length() > 0 { proj.tracks[0].id } else { 0 }
+    let pts = mujica_midi::automation_points_for(proj, cc_track, p.active_cc)
+    let def_val = if p.active_cc == mujica_midi::cc_pan { 64 } else if p.active_cc == mujica_midi::cc_expression { 127 } else { 100 }
+    let poly : Array[(Double, Double)] = []
+    if pts.length() == 0 {
+      let ay = sus_top + 3.0 + (1.0 - def_val.to_double() / 127.0) * (roll_sustain_h - 6.0)
+      poly.push((roll_gutter_w, ay))
+      poly.push((w, ay))
+    } else {
+      let fy = sus_top + 3.0 + (1.0 - mujica_midi::clamp_f(pts[0].value.to_double() / 127.0, 0.0, 1.0)) * (roll_sustain_h - 6.0)
+      poly.push((roll_gutter_w, fy))
+      let mut pi = 0
+      while pi < pts.length() {
+        let pt = pts[pi]
+        let ax = mujica_midi::clamp_f(roll_gutter_w + ((pt.tick.to_double() / ppq.to_double() - scroll_b) / vis_beats) * grid_w, roll_gutter_w, w)
+        let ay = sus_top + 3.0 + (1.0 - mujica_midi::clamp_f(pt.value.to_double() / 127.0, 0.0, 1.0)) * (roll_sustain_h - 6.0)
+        poly.push((ax, ay))
+        pi += 1
+      }
+      let ly = sus_top + 3.0 + (1.0 - mujica_midi::clamp_f(pts[pts.length() - 1].value.to_double() / 127.0, 0.0, 1.0)) * (roll_sustain_h - 6.0)
+      poly.push((w, ly))
+    }
+    if poly.length() >= 2 {
+      lines.push(paint::line(poly, width=1.6, color=automation_cc_color(p.active_cc)))
     }
   }
 

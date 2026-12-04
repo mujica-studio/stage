@@ -128,6 +128,7 @@ test "piano roll emits velocity & CC 64 lanes and hit-tests ruler, notes, veloci
     marquee_x1: 600.0,
     marquee_y1: 500.0,
     tool_mode: 0,
+    active_cc: mujica_midi::cc_sustain,
   }
   let r_rects = build_roll_rects(1280.0, 720.0, rp)
   let r_lines = build_roll_lines(1280.0, 720.0, rp)
@@ -167,6 +168,12 @@ test "tracks timeline emits tempo strip, track lanes, region clips, and hit-test
     scroll_beats: base_tp.scroll_beats,
     show_tempo_track: true,
     cycle_enabled: true,
+    show_markers: false,
+    show_automation: false,
+    automation_cc: mujica_midi::cc_volume,
+    recording: false,
+    rec_track_id: 0,
+    rec_start_tick: 0,
   }
   let rects = build_tracks_rects(1280.0, 640.0, tp)
   let lines = build_tracks_lines(1280.0, 640.0, tp)
@@ -216,6 +223,55 @@ test "step sequencer emits 8x16 pads, velocity bars, and hit-tests cells cleanly
   debug_assert(k_pad == 1 && r1 == 0 && st1 == 0, "pad hit maps to (0, 0)")
   let (k_vel, vst, vval) = step_seq_hit_test(seq_gutter_w + 10.0, 240.0, 960.0, 260.0)
   debug_assert(k_vel == 2 && vst == 0 && vval >= 16 && vval <= 127, "velocity lane click returns valid velocity")
+}
+
+test "v0.6.0 tracks section markers strip, automation curves, live rec clip, and roll CC11 curve" {
+  let proj = mujica_midi::demo_nocturne()
+  let tp = TracksRenderParams::{
+    project: proj,
+    theme: proj.visual.theme,
+    pos_secs: 2.0,
+    selected_track_id: 0,
+    selected_region_id: 1,
+    zoom_x: 1.0,
+    scroll_beats: 0.0,
+    show_tempo_track: false,
+    cycle_enabled: false,
+    show_markers: true,
+    show_automation: true,
+    automation_cc: mujica_midi::cc_volume,
+    recording: true,
+    rec_track_id: 0,
+    rec_start_tick: 0,
+  }
+  let rects = build_tracks_rects(1280.0, 480.0, tp)
+  let lines = build_tracks_lines(1280.0, 480.0, tp)
+  debug_assert(rects.length() > 40, "renders markers strip, live rec bar, and automation breakpoint dots")
+  debug_assert(lines.length() > 10, "renders section vertical guides and smooth automation polylines")
+
+  // Clicking marker at tick 0 hits kind == 4 (jump to marker)
+  let (km, mid, mtick) = tracks_hit_test(4.0, tracks_ruler_h + 8.0, 1280.0, 480.0, tp)
+  debug_assert(km == 4 && mid >= 1 && mtick == 0, "clicking Intro marker flag jumps to marker")
+
+  // Automation hit-test inside first track lane returns track_id == 0 and valid 0..127 value
+  let hdr_h = tracks_header_height(true, false)
+  let (atr, atick, aval) = tracks_automation_hit_test(320.0, hdr_h + 20.0, 1280.0, 480.0, tp)
+  debug_assert(atr == 0 && atick >= 0 && aval >= 0 && aval <= 127, "tracks_automation_hit_test resolves track/tick/val")
+
+  // Piano Roll CC11 Expression continuous curve mode
+  let base_rp = default_roll_params(proj, 1.0, -1)
+  let rp_cc11 = RollRenderParams::{
+    project: base_rp.project, theme: base_rp.theme, color_mode: base_rp.color_mode,
+    pos_secs: base_rp.pos_secs, selected_note_id: -1, selected_note_ids: [],
+    zoom_x: 1.0, scroll_beats: 0.0, grid_div: 2, filter_track_id: 0,
+    pitch_offset: 0, hover_pitch: -1, marquee_active: false,
+    marquee_x0: 0.0, marquee_y0: 0.0, marquee_x1: 0.0, marquee_y1: 0.0,
+    tool_mode: 0, active_cc: mujica_midi::cc_expression,
+  }
+  let cc_lines = build_roll_lines(1280.0, 640.0, rp_cc11)
+  debug_assert(cc_lines.length() > 15, "roll CC11 curve emits polyline")
+  let (k_cc, t_cc, v_cc) = roll_hit_test_ex(300.0, 631.0, 1280.0, 640.0, rp_cc11)
+  debug_assert(k_cc == 5 && t_cc >= 0 && v_cc >= 0 && v_cc <= 127, "roll CC11 hit returns continuous 0..127")
 }
 
 test "grand staff score renders treble/bass staves, accidentals, ledger lines, and exports MusicXML" {
