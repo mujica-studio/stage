@@ -135,7 +135,18 @@ test "piano roll emits velocity & CC 64 lanes and hit-tests ruler, notes, veloci
 
 test "tracks timeline emits tempo strip, track lanes, region clips, and hit-tests cleanly" {
   let proj = mujica_midi::demo_by_index(2)
-  let tp = default_tracks_params(proj, 1.5, 0, proj.regions[0].id)
+  let base_tp = default_tracks_params(proj, 1.5, 0, proj.regions[0].id)
+  let tp = TracksRenderParams::{
+    project: base_tp.project,
+    theme: base_tp.theme,
+    pos_secs: base_tp.pos_secs,
+    selected_track_id: base_tp.selected_track_id,
+    selected_region_id: base_tp.selected_region_id,
+    zoom_x: base_tp.zoom_x,
+    scroll_beats: base_tp.scroll_beats,
+    show_tempo_track: true,
+    cycle_enabled: true,
+  }
   let rects = build_tracks_rects(1280.0, 640.0, tp)
   let lines = build_tracks_lines(1280.0, 640.0, tp)
   debug_assert(rects.length() > 30, "tracks canvas emits tempo segments, lanes, regions, and note previews")
@@ -147,7 +158,19 @@ test "tracks timeline emits tempo strip, track lanes, region clips, and hit-test
   let (k_tempo, _, bpm_t) = tracks_hit_test(240.0, 36.0, 1280.0, 640.0, tp)
   debug_assert(k_tempo == 3 && bpm_t >= 40 && bpm_t <= 240, "tempo strip hit returns valid BPM")
 
-  let (k_reg, reg_id, tr_id) = tracks_hit_test(120.0, 80.0, 1280.0, 640.0, tp)
+  let (k_reg, reg_id, tr_id) = tracks_hit_test(120.0, 70.0, 1280.0, 640.0, tp)
   debug_assert((k_reg == 1 && reg_id >= 0) || k_reg == 2, "track lane click hits region or track")
   debug_assert(tr_id == 0, "first row maps to track 0")
+}
+
+test "channel strip vertical fader, stereo peak meter, mini EQ, and velocity gradient" {
+  debug_assert(daw_velocity_color(10) == 0x8A76C8FFL && daw_velocity_color(120) == 0xC96A5EFFL, "Logic velocity stops")
+  let f_rects = build_channel_fader_rects(84.0, 180.0, 0.78, 0.65, 0.94, false)
+  debug_assert(f_rects.length() >= 12, "fader groove, thumb, and segmented L/R peak bars")
+  let eq_r = build_mini_eq_rects(84.0, 26.0)
+  let eq_l = build_mini_eq_lines(84.0, 26.0, true)
+  debug_assert(eq_r.length() == 2 && eq_l.length() == 1, "mini EQ thumbnail")
+  let v_top = hit_test_channel_fader(10.0, 180.0)
+  let v_bot = hit_test_channel_fader(170.0, 180.0)
+  debug_assert(v_top > 0.9 && v_bot < 0.1, "fader Y hit mapping")
 }

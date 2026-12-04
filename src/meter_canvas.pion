@@ -1,0 +1,153 @@
+// Flat Slate Dark DAW channel-strip GPU painters (fader + dual stereo peak meter + mini EQ thumbnail)
+// calibrated directly against Surf's tokens.json & Logic Pro dark chrome.
+
+import "paint"
+import "mujica_midi"
+
+/// Logic Pro 6-stop MIDI velocity color gradient (soft purple -> blue -> teal -> olive -> amber -> coral).
+pub fn daw_velocity_color(vel : Int) -> Int64 {
+  let v = mujica_midi::clamp_int(vel, 1, 127)
+  if v <= 26 {
+    0x8A76C8FFL
+  } else if v <= 52 {
+    0x5F8FD0FFL
+  } else if v <= 76 {
+    0x5CAD8AFFL
+  } else if v <= 98 {
+    0xB5B45EFFL
+  } else if v <= 114 {
+    0xCF9356FFL
+  } else {
+    0xC96A5EFFL
+  }
+}
+
+/// Desaturated DAW track colors for regions & track header stripes (flat, high-contrast on #191d25).
+pub fn daw_track_accent(color_idx : Int) -> Int64 {
+  let m = ((color_idx % 6) + 6) % 6
+  if m == 0 {
+    0x5CAD8AFFL // emerald green (matches Surf default Piano / Kontakt track)
+  } else if m == 1 {
+    0x5F8FD0FFL // slate blue
+  } else if m == 2 {
+    0xB3A9DCFFL // soft violet (VST)
+  } else if m == 3 {
+    0xCF9356FFL // warm amber
+  } else if m == 4 {
+    0x6CB8D6FFL // cyan accent
+  } else {
+    0xC96A5EFFL // muted coral
+  }
+}
+
+/// Subtle channel-strip mini EQ thumbnail background & curve.
+pub fn build_mini_eq_rects(w : Double, h : Double) -> Array[paint::Rect] {
+  let rects : Array[paint::Rect] = []
+  if w < 12.0 || h < 8.0 { return rects }
+  rects.push(paint::rect(0.0, 0.0, w, h, color=0x15191FFFL, corners=(2.0, 2.0, 2.0, 2.0)))
+  rects.push(paint::rect(1.0, h * 0.5, w - 2.0, 1.0, color=0x242A33FFL))
+  rects
+}
+
+pub fn build_mini_eq_lines(w : Double, h : Double, active : Bool) -> Array[paint::Line] {
+  let lines : Array[paint::Line] = []
+  if w < 12.0 || h < 8.0 { return lines }
+  let mid = h * 0.56
+  let col = if active { 0x6CB8D6BBL } else { 0x4F566399L }
+  lines.push(paint::line(
+    [
+      (2.0, mid + 2.0),
+      (w * 0.22, mid - 2.5),
+      (w * 0.55, mid - 1.0),
+      (w * 0.78, mid - 3.0),
+      (w - 2.0, mid + 1.0),
+    ],
+    width=1.2,
+    color=col,
+  ))
+  lines
+}
+
+/// Vertical Channel Strip Fader + Dual Stereo Peak Meter painter.
+/// `vol_01`: fader normalized position [0.0, 1.0] (0.78 ~= 0.0 dB).
+/// `peak_l`, `peak_r`: instantaneous linear peak [0.0, 1.0].
+pub fn build_channel_fader_rects(
+  w : Double,
+  h : Double,
+  vol_01 : Double,
+  peak_l : Double,
+  peak_r : Double,
+  muted : Bool,
+) -> Array[paint::Rect] {
+  let rects : Array[paint::Rect] = []
+  if w < 24.0 || h < 36.0 { return rects }
+
+  let pad_y = 6.0
+  let track_h = h - pad_y * 2.0
+  let v = mujica_midi::clamp_f(vol_01, 0.0, 1.0)
+  let pl = mujica_midi::clamp_f(peak_l, 0.0, 1.0)
+  let pr = mujica_midi::clamp_f(peak_r, 0.0, 1.0)
+
+  // Left half: vertical fader slot + metallic thumb with cyan indicator line
+  let fader_cx = w * 0.36
+  rects.push(paint::rect(fader_cx - 2.0, pad_y, 4.0, track_h, color=0x11151BFFL, corners=(2.0, 2.0, 2.0, 2.0)))
+  // Unity 0 dB tick notch (~78%)
+  let unity_y = pad_y + (1.0 - 0.78) * track_h
+  rects.push(paint::rect(fader_cx - 10.0, unity_y, 6.0, 1.0, color=0x4F5663FFL))
+  rects.push(paint::rect(fader_cx + 4.0, unity_y, 6.0, 1.0, color=0x4F5663FFL))
+
+  // Fader thumb (Logic flat sculpted cap)
+  let thumb_w = 18.0
+  let thumb_h = 24.0
+  let thumb_y = pad_y + (1.0 - v) * (track_h - thumb_h)
+  rects.push(paint::rect(fader_cx - thumb_w * 0.5 - 1.0, thumb_y - 1.0, thumb_w + 2.0, thumb_h + 2.0, color=0x0E1217FFL, corners=(3.0, 3.0, 3.0, 3.0)))
+  rects.push(paint::rect(fader_cx - thumb_w * 0.5, thumb_y, thumb_w, thumb_h, color=0x2F3644FFL, corners=(2.0, 2.0, 2.0, 2.0)))
+  rects.push(paint::rect(fader_cx - thumb_w * 0.5 + 1.0, thumb_y + 1.0, thumb_w - 2.0, 3.0, color=0x3E4656FFL, corners=(1.0, 1.0, 0.0, 0.0)))
+  let cap_line_col = if muted { 0x6D7584FFL } else { 0x6CB8D6FFL }
+  rects.push(paint::rect(fader_cx - thumb_w * 0.5 + 2.0, thumb_y + thumb_h * 0.5 - 1.0, thumb_w - 4.0, 2.0, color=cap_line_col))
+
+  // Right side: dual L/R stereo meter bars
+  let meter_x0 = w * 0.68
+  let bar_w = 5.0
+  let gap = 2.0
+  rects.push(paint::rect(meter_x0, pad_y, bar_w, track_h, color=0x11151BFFL, corners=(1.0, 1.0, 1.0, 1.0)))
+  rects.push(paint::rect(meter_x0 + bar_w + gap, pad_y, bar_w, track_h, color=0x11151BFFL, corners=(1.0, 1.0, 1.0, 1.0)))
+
+  // Segmented level fills (green < 0.72, amber < 0.90, coral red >= 0.90)
+  let levels = [pl, pr]
+  let xs = [meter_x0, meter_x0 + bar_w + gap]
+  let mut ch = 0
+  while ch < 2 {
+    let lv = levels[ch]
+    let bx = xs[ch]
+    if lv > 0.01 {
+      let total_h = lv * track_h
+      let green_lv = if lv > 0.72 { 0.72 } else { lv }
+      let gh = green_lv * track_h
+      let g_col = if muted { 0x4F5663FFL } else { 0x6CC596FFL }
+      rects.push(paint::rect(bx, pad_y + track_h - gh, bar_w, gh, color=g_col))
+      if lv > 0.72 {
+        let amber_lv = (if lv > 0.90 { 0.90 } else { lv }) - 0.72
+        let ah = amber_lv * track_h
+        let a_col = if muted { 0x5E6674FFL } else { 0xD6B25EFFL }
+        rects.push(paint::rect(bx, pad_y + track_h - (0.72 * track_h + ah), bar_w, ah, color=a_col))
+      }
+      if lv > 0.90 {
+        let rh = total_h - 0.90 * track_h
+        let r_col = if muted { 0x6D7584FFL } else { 0xD9596AFFL }
+        rects.push(paint::rect(bx, pad_y + track_h - total_h, bar_w, rh, color=r_col))
+      }
+    }
+    ch += 1
+  }
+  rects
+}
+
+/// Convert pointer Y inside the fader canvas into normalized volume [0.0, 1.0].
+pub fn hit_test_channel_fader(py : Double, h : Double) -> Double {
+  let pad_y = 6.0
+  let thumb_h = 24.0
+  let usable = h - pad_y * 2.0 - thumb_h
+  if usable <= 4.0 { return 0.78 }
+  mujica_midi::clamp_f(1.0 - (py - pad_y - thumb_h * 0.5) / usable, 0.0, 1.0)
+}

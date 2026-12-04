@@ -1,15 +1,16 @@
-// GPU-rendered Multi-Track Arrangement Timeline Canvas (Tracks View):
-// - Top Bar/Beat Ruler + Global Tempo Map curve strip
-// - Per-track colored lanes with Region glass clips & pitch-scaled mini note silhouettes
-// - Interactive hit-testing for playhead scrubbing, region selection, track selection, and tempo point editing.
+// GPU-rendered Multi-Track Arrangement Timeline Canvas (Surf Slate Dark DAW Style):
+// - Flat 26px Bar/Beat Ruler (with Cycle loop band & optional Global Tempo Map strip)
+// - 54px per-track lanes aligned 1:1 with the left Track Headers column
+// - Translucent 15%/22% track-colored Regions with crisp 1px borders & miniature note silhouettes
+// - Crisp 1px cyan (#6cb8d6) playhead cursor.
 
 import "paint"
 import "mujica_midi"
 
-pub let tracks_ruler_h : Double = 24.0
-pub let tracks_tempo_h : Double = 26.0
-pub let tracks_row_h : Double = 68.0
-pub let tracks_gutter_w : Double = 14.0
+pub let tracks_ruler_h : Double = 26.0
+pub let tracks_tempo_h : Double = 24.0
+pub let tracks_row_h : Double = 54.0
+pub let tracks_gutter_w : Double = 0.0
 
 pub struct TracksRenderParams {
   pub project : mujica_midi::Project
@@ -19,6 +20,8 @@ pub struct TracksRenderParams {
   pub selected_region_id : Int
   pub zoom_x : Double
   pub scroll_beats : Double
+  pub show_tempo_track : Bool
+  pub cycle_enabled : Bool
 }
 
 pub fn default_tracks_params(
@@ -35,7 +38,13 @@ pub fn default_tracks_params(
     selected_region_id: selected_region_id,
     zoom_x: 1.0,
     scroll_beats: 0.0,
+    show_tempo_track: false,
+    cycle_enabled: false,
   }
+}
+
+fn tracks_header_h(p : TracksRenderParams) -> Double {
+  if p.show_tempo_track { tracks_ruler_h + tracks_tempo_h } else { tracks_ruler_h }
 }
 
 /// Hit-test the Tracks arrangement timeline canvas.
@@ -43,7 +52,7 @@ pub fn default_tracks_params(
 /// - `(0, tick, 0)`              : top ruler scrub
 /// - `(1, region_id, track_id)`  : clicked an existing region clip
 /// - `(2, tick, track_id)`       : clicked empty area inside a track lane
-/// - `(3, tick, bpm_int)`        : clicked the global Tempo Map strip
+/// - `(3, tick, bpm_int)`        : clicked the global Tempo Map strip (when shown)
 /// - `(-1, 0, 0)`                : outside interactive area
 pub fn tracks_hit_test(
   px : Double,
@@ -52,7 +61,7 @@ pub fn tracks_hit_test(
   h : Double,
   p : TracksRenderParams,
 ) -> (Int, Int, Int) {
-  let header_h = tracks_ruler_h + tracks_tempo_h
+  let header_h = tracks_header_h(p)
   if w <= tracks_gutter_w + 16.0 || h <= header_h + 16.0 || px < tracks_gutter_w {
     return (-1, 0, 0)
   }
@@ -69,8 +78,8 @@ pub fn tracks_hit_test(
     return (0, tick, 0)
   }
 
-  // 3. Tempo Map strip
-  if py <= header_h {
+  // 3. Optional Global Tempo Map strip
+  if p.show_tempo_track && py <= header_h {
     let frac = mujica_midi::clamp_f(1.0 - (py - tracks_ruler_h) / tracks_tempo_h, 0.0, 1.0)
     let bpm = mujica_midi::clamp_int((50.0 + frac * 150.0).round().to_int(), 40, 240)
     let snapped_bar = (tick / (ppq * 4)) * (ppq * 4)
@@ -104,65 +113,65 @@ pub fn tracks_hit_test(
 
 pub fn build_tracks_rects(w : Double, h : Double, p : TracksRenderParams) -> Array[paint::Rect] {
   let rects : Array[paint::Rect] = []
-  let header_h = tracks_ruler_h + tracks_tempo_h
+  let header_h = tracks_header_h(p)
   if w < 80.0 || h < header_h + 24.0 {
     return rects
   }
 
   let proj = p.project
   let ppq = if proj.ppq > 0 { proj.ppq } else { 480 }
-  let pal = mujica_midi::theme_palette(p.theme)
   let grid_w = w - tracks_gutter_w
   let vis_beats = roll_visible_beats(proj, p.zoom_x)
   let scroll_b = if p.scroll_beats < 0.0 { 0.0 } else { p.scroll_beats }
 
-  // Backdrop, Ruler, Tempo strip
-  rects.push(paint::rect(0.0, 0.0, w, h, color=pal.bg_top))
-  rects.push(paint::rect(0.0, 0.0, w, tracks_ruler_h, color=0x101420FFL))
-  rects.push(paint::rect(0.0, tracks_ruler_h, w, tracks_tempo_h, color=0x0E121EFFL))
-
-  // Tempo Map stepped bar segments
-  let mut ti = 0
-  while ti < proj.tempos.length() {
-    let tp = proj.tempos[ti]
-    let next_tick = if ti + 1 < proj.tempos.length() {
-      proj.tempos[ti + 1].tick
-    } else {
-      mujica_midi::project_duration_ticks(proj) + ppq * 4
+  // Flat Slate Dark surfaces (tokens.json)
+  rects.push(paint::rect(0.0, 0.0, w, h, color=0x161A21FFL))
+  rects.push(paint::rect(0.0, 0.0, w, tracks_ruler_h, color=0x1B2029FFL))
+  if p.cycle_enabled {
+    let dur_b = mujica_midi::project_duration_ticks(proj).to_double() / ppq.to_double()
+    let cx0 = mujica_midi::clamp_f(tracks_gutter_w + ((0.0 - scroll_b) / vis_beats) * grid_w, 0.0, w)
+    let cx1 = mujica_midi::clamp_f(tracks_gutter_w + ((dur_b - scroll_b) / vis_beats) * grid_w, 0.0, w)
+    if cx1 > cx0 + 4.0 {
+      rects.push(paint::rect(cx0, 0.0, cx1 - cx0, 6.0, color=0xD6B25EDDL))
     }
-    let x0 = mujica_midi::clamp_f(tracks_gutter_w + ((tp.tick.to_double() / ppq.to_double() - scroll_b) / vis_beats) * grid_w, tracks_gutter_w, w)
-    let x1 = mujica_midi::clamp_f(tracks_gutter_w + ((next_tick.to_double() / ppq.to_double() - scroll_b) / vis_beats) * grid_w, tracks_gutter_w, w)
-    if x1 > x0 + 1.0 {
-      let frac = mujica_midi::clamp_f((tp.bpm - 40.0) / 180.0, 0.08, 1.0)
-      let th = frac * (tracks_tempo_h - 6.0)
-      let ty = tracks_ruler_h + tracks_tempo_h - 3.0 - th
-      rects.push(paint::rect(x0, ty, x1 - x0, th, color=0xFFB83833L))
-      rects.push(paint::rect(x0, ty, x1 - x0, 2.0, color=0xFFB838EEL))
-      rects.push(paint::rect(x0 - 3.0, ty - 2.0, 6.0, 6.0, color=0xFFD984FFL, corners=(3.0, 3.0, 3.0, 3.0)))
-    }
-    ti += 1
   }
 
-  // Track lanes + Regions + Mini note previews
+  // Optional Global Tempo Map strip
+  if p.show_tempo_track {
+    rects.push(paint::rect(0.0, tracks_ruler_h, w, tracks_tempo_h, color=0x15191FFFL))
+    let mut ti = 0
+    while ti < proj.tempos.length() {
+      let tp = proj.tempos[ti]
+      let next_tick = if ti + 1 < proj.tempos.length() {
+        proj.tempos[ti + 1].tick
+      } else {
+        mujica_midi::project_duration_ticks(proj) + ppq * 4
+      }
+      let x0 = mujica_midi::clamp_f(tracks_gutter_w + ((tp.tick.to_double() / ppq.to_double() - scroll_b) / vis_beats) * grid_w, tracks_gutter_w, w)
+      let x1 = mujica_midi::clamp_f(tracks_gutter_w + ((next_tick.to_double() / ppq.to_double() - scroll_b) / vis_beats) * grid_w, tracks_gutter_w, w)
+      if x1 > x0 + 1.0 {
+        let frac = mujica_midi::clamp_f((tp.bpm - 40.0) / 180.0, 0.10, 1.0)
+        let th = frac * (tracks_tempo_h - 6.0)
+        let ty = tracks_ruler_h + tracks_tempo_h - 3.0 - th
+        rects.push(paint::rect(x0, ty, x1 - x0, th, color=0x6CB8D628L))
+        rects.push(paint::rect(x0, ty, x1 - x0, 1.5, color=0x6CB8D6DDL))
+        rects.push(paint::rect(x0 - 2.5, ty - 2.0, 5.0, 5.0, color=0x6CB8D6FFL, corners=(2.5, 2.5, 2.5, 2.5)))
+      }
+      ti += 1
+    }
+  }
+
+  // Track lanes + Regions + Mini note silhouettes
   let mut idx = 0
   while idx < proj.tracks.length() {
     let tr = proj.tracks[idx]
     let y = header_h + idx.to_double() * tracks_row_h
     if y < h {
-      let (body_c, core_c, _) = mujica_midi::track_color(tr.color_idx)
+      let accent = daw_track_accent(tr.color_idx)
       let is_sel_tr = tr.id == p.selected_track_id
       let muted = !mujica_midi::is_track_audible(proj, tr.id)
-      let lane_bg = if is_sel_tr {
-        0x161E32FFL
-      } else if idx % 2 == 0 {
-        0x0D1220FFL
-      } else {
-        0x101626FFL
-      }
+      let lane_bg = if is_sel_tr { 0x232A36FFL } else { 0x191D25FFL }
       rects.push(paint::rect(tracks_gutter_w, y, grid_w, tracks_row_h - 1.0, color=lane_bg))
-      // Left track color stripe
-      let stripe_col = if muted { mujica_midi::with_alpha(body_c, 0.30) } else { body_c }
-      rects.push(paint::rect(2.0, y + 4.0, tracks_gutter_w - 5.0, tracks_row_h - 9.0, color=stripe_col, corners=(3.0, 3.0, 3.0, 3.0)))
 
       // Regions on this track
       let mut ri = 0
@@ -176,31 +185,41 @@ pub fn build_tracks_rects(w : Double, h : Double, p : TracksRenderParams) -> Arr
           let rw = cx1 - cx0
           if rw >= 4.0 {
             let is_sel_reg = reg.id == p.selected_region_id
-            let clip_y = y + 5.0
-            let clip_h = tracks_row_h - 11.0
-            let alpha = if muted { 0.16 } else if is_sel_reg { 0.34 } else { 0.22 }
-            if is_sel_reg {
-              rects.push(paint::rect(cx0 - 1.5, clip_y - 1.5, rw + 3.0, clip_h + 3.0, color=0xFFFFFFBBL, corners=(7.0, 7.0, 7.0, 7.0)))
+            let clip_y = y + 3.0
+            let clip_h = tracks_row_h - 7.0
+            let fill_alpha = if muted { 0.08 } else if is_sel_reg { 0.22 } else { 0.14 }
+            let border_col = if muted {
+              mujica_midi::with_alpha(accent, 0.25)
+            } else if is_sel_reg {
+              mujica_midi::with_alpha(accent, 0.92)
+            } else {
+              mujica_midi::with_alpha(accent, 0.55)
             }
-            rects.push(paint::rect(cx0, clip_y, rw, clip_h, color=mujica_midi::with_alpha(body_c, alpha), corners=(6.0, 6.0, 6.0, 6.0)))
-            // Top clip header accent bar
-            rects.push(paint::rect(cx0, clip_y, rw, 5.0, color=mujica_midi::with_alpha(body_c, if muted { 0.35 } else { 0.85 }), corners=(6.0, 6.0, 0.0, 0.0)))
+            // Crisp 1px border (simulated via outer rect + inner body)
+            rects.push(paint::rect(cx0, clip_y, rw, clip_h, color=border_col, corners=(3.0, 3.0, 3.0, 3.0)))
+            if rw > 2.0 && clip_h > 2.0 {
+              rects.push(paint::rect(cx0 + 1.0, clip_y + 1.0, rw - 2.0, clip_h - 2.0, color=lane_bg, corners=(2.0, 2.0, 2.0, 2.0)))
+              rects.push(paint::rect(cx0 + 1.0, clip_y + 1.0, rw - 2.0, clip_h - 2.0, color=mujica_midi::with_alpha(accent, fill_alpha), corners=(2.0, 2.0, 2.0, 2.0)))
+              // Subtle top header tint bar inside region
+              rects.push(paint::rect(cx0 + 1.0, clip_y + 1.0, rw - 2.0, 11.0, color=mujica_midi::with_alpha(accent, if muted { 0.12 } else { 0.26 }), corners=(2.0, 2.0, 0.0, 0.0)))
+            }
 
-            // Mini pitch-scaled note silhouettes inside region
-            let note_top = clip_y + 8.0
-            let note_h_area = clip_h - 12.0
+            // Crisp miniature note silhouettes inside region (matches Surf app.png!)
+            let note_top = clip_y + 14.0
+            let note_h_area = clip_h - 18.0
+            let note_col = mujica_midi::with_alpha(accent, if muted { 0.30 } else { 0.85 })
             let mut ni = 0
             while ni < proj.notes.length() {
               let n = proj.notes[ni]
               if n.track == tr.id && n.start_tick >= reg.start_tick && n.start_tick < reg.start_tick + reg.duration_ticks {
                 let nx = tracks_gutter_w + ((n.start_tick.to_double() / ppq.to_double() - scroll_b) / vis_beats) * grid_w
                 let nw = (n.duration_ticks.to_double() / ppq.to_double() / vis_beats) * grid_w
-                let ncx0 = mujica_midi::clamp_f(nx, cx0 + 1.0, cx1 - 1.0)
-                let ncx1 = mujica_midi::clamp_f(nx + (if nw > 2.5 { nw } else { 2.5 }), cx0 + 1.0, cx1 - 1.0)
+                let ncx0 = mujica_midi::clamp_f(nx, cx0 + 2.0, cx1 - 2.0)
+                let ncx1 = mujica_midi::clamp_f(nx + (if nw > 2.0 { nw } else { 2.0 }), cx0 + 2.0, cx1 - 2.0)
                 if ncx1 > ncx0 {
                   let p_norm = mujica_midi::clamp_f((n.pitch - 28).to_double() / 72.0, 0.0, 1.0)
                   let ny = note_top + (1.0 - p_norm) * note_h_area
-                  rects.push(paint::rect(ncx0, ny, ncx1 - ncx0, 2.2, color=mujica_midi::with_alpha(core_c, if muted { 0.35 } else { 0.88 })))
+                  rects.push(paint::rect(ncx0, ny, ncx1 - ncx0, 1.6, color=note_col))
                 }
               }
               ni += 1
@@ -213,13 +232,13 @@ pub fn build_tracks_rects(w : Double, h : Double, p : TracksRenderParams) -> Arr
     idx += 1
   }
 
-  // Playhead cursor (Tempo-Map synchronized)
+  // Crisp cyan (#6cb8d6) Playhead cursor
   let pos_tick = mujica_midi::project_secs_to_tick(proj, p.pos_secs)
   let pos_beats = pos_tick.to_double() / ppq.to_double()
   let px = tracks_gutter_w + ((pos_beats - scroll_b) / vis_beats) * grid_w
   if px >= tracks_gutter_w && px <= w {
-    rects.push(paint::rect(px - 5.0, 4.0, 10.0, 14.0, color=pal.strike_line, corners=(3.0, 3.0, 5.0, 5.0)))
-    rects.push(paint::rect(px - 1.0, tracks_ruler_h, 2.0, h - tracks_ruler_h, color=mujica_midi::with_alpha(pal.strike_line, 0.92)))
+    rects.push(paint::rect(px - 4.0, 6.0, 8.0, 11.0, color=0x6CB8D6FFL, corners=(1.0, 1.0, 4.0, 4.0)))
+    rects.push(paint::rect(px - 0.6, 17.0, 1.2, h - 17.0, color=0x6CB8D6EEL))
   }
 
   rects
@@ -227,18 +246,17 @@ pub fn build_tracks_rects(w : Double, h : Double, p : TracksRenderParams) -> Arr
 
 pub fn build_tracks_lines(w : Double, h : Double, p : TracksRenderParams) -> Array[paint::Line] {
   let lines : Array[paint::Line] = []
-  let header_h = tracks_ruler_h + tracks_tempo_h
+  let header_h = tracks_header_h(p)
   if w < 80.0 || h < header_h + 24.0 {
     return lines
   }
   let proj = p.project
-  let pal = mujica_midi::theme_palette(p.theme)
   let grid_w = w - tracks_gutter_w
   let vis_beats = roll_visible_beats(proj, p.zoom_x)
   let scroll_b = if p.scroll_beats < 0.0 { 0.0 } else { p.scroll_beats }
   let beats_per_bar = if proj.time_sig_num > 0 { proj.time_sig_num } else { 4 }
 
-  // Vertical bar & beat grid
+  // Vertical bar & beat grid (tokens.json hairlines #2c323d / #20252f)
   let first_b = scroll_b.floor().to_int()
   let last_b = (scroll_b + vis_beats).ceil().to_int()
   let mut b = first_b
@@ -246,25 +264,28 @@ pub fn build_tracks_lines(w : Double, h : Double, p : TracksRenderParams) -> Arr
     let x = tracks_gutter_w + ((b.to_double() - scroll_b) / vis_beats) * grid_w
     if x >= tracks_gutter_w && x <= w {
       let is_bar = ((b % beats_per_bar) + beats_per_bar) % beats_per_bar == 0
-      if is_bar || p.zoom_x >= 1.5 {
-        let col = if is_bar { pal.grid_octave } else { pal.grid_bar }
-        lines.push(paint::line([(x, tracks_ruler_h), (x, h)], width=if is_bar { 1.0 } else { 0.6 }, color=col))
+      if is_bar {
+        lines.push(paint::line([(x, 12.0), (x, tracks_ruler_h)], width=1.0, color=0x4F5663FFL))
+        lines.push(paint::line([(x, header_h), (x, h)], width=1.0, color=0x262C37FFL))
+      } else if p.zoom_x >= 1.25 {
+        lines.push(paint::line([(x, header_h), (x, h)], width=0.6, color=0x1F242DFFL))
       }
     }
     b += 1
   }
 
-  // Horizontal dividers between header & tracks
-  lines.push(paint::line([(0.0, tracks_ruler_h), (w, tracks_ruler_h)], width=1.0, color=0xFFFFFF22L))
-  lines.push(paint::line([(0.0, header_h), (w, header_h)], width=1.0, color=0xFFFFFF2CL))
+  // Horizontal dividers between ruler, tempo track & lanes
+  lines.push(paint::line([(0.0, tracks_ruler_h), (w, tracks_ruler_h)], width=1.0, color=0x2C323DFFL))
+  if p.show_tempo_track {
+    lines.push(paint::line([(0.0, header_h), (w, header_h)], width=1.0, color=0x2C323DFFL))
+  }
   let mut idx = 1
   while idx <= proj.tracks.length() {
     let y = header_h + idx.to_double() * tracks_row_h
     if y <= h {
-      lines.push(paint::line([(0.0, y), (w, y)], width=1.0, color=0xFFFFFF18L))
+      lines.push(paint::line([(0.0, y), (w, y)], width=1.0, color=0x242A33FFL))
     }
     idx += 1
   }
-  lines.push(paint::line([(tracks_gutter_w, 0.0), (tracks_gutter_w, h)], width=1.0, color=0xFFFFFF22L))
   lines
 }
